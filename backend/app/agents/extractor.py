@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+import logging
+import re
+import time
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from app.config import get_settings
+from app.schemas.extraction import (
+    ExtractedDocument,
+    LineItemSchema,
+    TaxBreakdown,
+    VendorDetails,
+)
+
+logger = logging.getLogger(__name__)
+
+EXTRACTION_SYSTEM_PROMPT = """You are an expert financial document extraction agent for B2B audits.
+Extract structured financial fields from the provided invoice, bank statement, or tax PDF into the strict JSON schema.
+Rules:
+1. Preserve exact numbers as printed on the document—do NOT silently fix math errors (the compliance agent checks math discrepancies).
+2. Extract GSTIN/Tax ID, invoice number, issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor details, line items, and CGST/SGST/IGST/other tax breakdowns.
+3. Capture any unstructured remarks, payment terms, dispute notes, or audit annotations in `notes`.
+4. Set `confidence_score` between 0.0 and 1.0 honestly: lower it (< 0.80) if text is blurry, ambiguous, missing totals, or poorly scanned.
+"""
+
+
+def _parse_decimal(raw: str | None, default: Decimal = Decimal("0.00")) -> Decimal:
+    if not raw:
+        return default
+    cleaned = re.sub(r"[^\d.\-]", "", raw.replace(",", ""))
+    if not cleaned:
+        return default
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return default
+
+
+def _parse_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    raw = raw.strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y", "%d %B %Y"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocument:
+    """
+    Deterministic regex/heuristic parser used when GEMINI_API_KEY is not configured.
+    Handles messy B2B invoices, bank statements, and tax PDFs cleanly for local evaluation and tests.
+    """
+    text = raw_text or ""
+    lower = text.lower()
+
+    doc_type = "invoice"
+    if "bank statement" in lower or "account statement" in lower or "opening balance" in lower:
+        doc_type = "bank_statement"
+    elif "tax return" in lower or "gstr" in lower or "tds certificate" in lower or "form 26as" in lower:
+        doc_type = "tax_pdf"
+
+    vendor_match = re.search(
+        r"(?:Vendor\s*Details|Vendor|Supplier|From|Billed\s*By)\s*[:\-]\s*(?:\r?\n\s*)?([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
+    if not vendor_match:
+        vendor_match = re.search(r"Bank\s*[:\-]\s*(?:\r?\n\s*)?([^\n\r]+)", text, re.IGNORECASE)
+    vendor_name = vendor_match.group(1).strip() if vendor_match else f"Unknown Vendor ({filename})"
+
+    gstin_match = re.search(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1})\b", text)
+    inv_match = re.search(
+        r"(?:Invoice\s*(?:No|Number|#)|Statement\s*No|Ref(?:erence)?\s*No)\s*[:\-]\s*([A-Za-z0-9\-_/]+)",
+        text,
+        re.IGNORECASE,
+    )
+    inv_date_match = re.search(r"(?:Invoice\s*Date|Date|Statement\s*Date)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    due_date_match = re.search(r"(?:Due\s*Date|Payment\s*Due)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+
+    currency = "INR"
+    if "usd" in lower or "$" in text:
+        currency = "USD"
+    elif "eur" in lower or "€" in text:
+        currency = "EUR"
+
+    subtotal_match = re.search(r"(?:Subtotal|Taxable\s*Value|Net\s*Amount)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    cgst_match = re.search(r"CGST(?:\s*\([^)]+\))?\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    sgst_match = re.search(r"SGST(?:\s*\([^)]+\))?\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    igst_match = re.search(r"IGST(?:\s*\([^)]+\))?\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    total_tax_match = re.search(r"(?:Total\s*Tax|GST\s*Total|Tax\s*Amount)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    total_match = re.search(
+        r"(?:Grand\s*Total|Total\s*Amount|Invoice\s*Total|Amount\s*Due)\s*[:\-]\s*([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
+
+    cgst = _parse_decimal(cgst_match.group(1) if cgst_match else None)
+    sgst = _parse_decimal(sgst_match.group(1) if sgst_match else None)
+    igst = _parse_decimal(igst_match.group(1) if igst_match else None)
+    total_tax = _parse_decimal(total_tax_match.group(1) if total_tax_match else None)
+    if total_tax == Decimal("0.00") and (cgst + sgst + igst) > Decimal("0.00"):
+        total_tax = cgst + sgst + igst
+
+    subtotal = _parse_decimal(subtotal_match.group(1) if subtotal_match else None)
+    total_amount = _parse_decimal(total_match.group(1) if total_match else None)
+
+    # Extract line items formatted like:
+    # - "Item: Name | Qty: 2 | Unit: 5000 | TaxRate: 18 | Total: 10000"
+    # - "- Name | Qty: 1 | Rate: ?40,000.00 | Total: ?40,000.00"
+    # - "1. Name | Qty: 2 | Unit Price: ?15,000.00 | Amount: ?30,000.00"
+    line_items: list[LineItemSchema] = []
+    for m in re.finditer(
+        r"^(?:(?:Item|Line)\s*[:\-]|[-•*]|\d+\.)\s*([^|\n]+?)\s*\|\s*Qty\s*[:\-]\s*([\d.]+)\s*\|\s*(?:Unit\s*Price|Unit|Price|Rate)\s*[:\-]\s*[^\d\n]*([\d,]+(?:\.\d+)?)(?:\s*\|\s*Tax\s*Rate\s*[:\-]\s*([\d.]+)%?)?(?:\s*\|\s*(?:Total|Amount)\s*[:\-]\s*[^\d\n]*([\d,]+(?:\.\d+)?))?",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        qty = _parse_decimal(m.group(2), Decimal("1"))
+        unit_p = _parse_decimal(m.group(3))
+        tax_r = _parse_decimal(m.group(4))
+        lt = _parse_decimal(m.group(5)) if m.group(5) else (qty * unit_p)
+        tax_amt = (lt * tax_r / Decimal("100")).quantize(Decimal("0.01")) if tax_r > 0 else Decimal("0.00")
+        line_items.append(
+            LineItemSchema(
+                description=m.group(1).strip(),
+                quantity=qty,
+                unit_price=unit_p,
+                tax_rate=tax_r,
+                tax_amount=tax_amt,
+                line_total=lt,
+            )
+        )
+
+    if not line_items and subtotal > Decimal("0.00"):
+        line_items.append(
+            LineItemSchema(
+                description=f"{doc_type.replace('_', ' ').title()} primary charge",
+                quantity=Decimal("1"),
+                unit_price=subtotal,
+                tax_rate=Decimal("18.00") if total_tax > 0 else Decimal("0.00"),
+                tax_amount=total_tax,
+                line_total=subtotal,
+            )
+        )
+
+    notes_match = re.search(r"(?:Notes|Remarks|Terms|Memo)\s*[:\-]\s*(.+)", text, re.IGNORECASE | re.DOTALL)
+    notes = notes_match.group(1).strip()[:1000] if notes_match else text[:400].strip()
+
+    payment_status = "unpaid"
+    if "overdue" in lower or "past due" in lower:
+        payment_status = "overdue"
+    elif "paid" in lower and "unpaid" not in lower:
+        payment_status = "paid"
+
+    # Estimate confidence
+    conf = 0.92
+    if "blurry" in lower or "illegible" in lower or "scan quality: low" in lower:
+        conf = 0.62
+    elif not inv_match or total_amount == Decimal("0.00"):
+        conf = 0.74
+    conf_match = re.search(r"Confidence\s*[:\-]\s*(0\.\d+|1\.0)", text, re.IGNORECASE)
+    if conf_match:
+        conf = float(conf_match.group(1))
+
+    return ExtractedDocument(
+        document_type=doc_type,
+        invoice_number=inv_match.group(1).strip() if inv_match else None,
+        invoice_date=_parse_date(inv_date_match.group(1) if inv_date_match else None),
+        due_date=_parse_date(due_date_match.group(1) if due_date_match else None),
+        payment_status=payment_status,
+        currency=currency,
+        vendor=VendorDetails(
+            name=vendor_name,
+            gstin=gstin_match.group(1) if gstin_match else None,
+        ),
+        line_items=line_items,
+        tax_breakdown=TaxBreakdown(
+            cgst=cgst,
+            sgst=sgst,
+            igst=igst,
+            other_tax=Decimal("0.00"),
+            total_tax=total_tax,
+        ),
+        subtotal=subtotal,
+        total_amount=total_amount,
+        notes=notes,
+        confidence_score=conf,
+    )
+
+
+def run_extractor_agent(
+    filename: str,
+    content_type: str,
+    raw_text: str,
+    file_bytes: bytes | None = None,
+) -> tuple[ExtractedDocument, dict[str, Any]]:
+    """
+    Extractor Agent: Uses Gemini API with Structured Outputs (Pydantic schema)
+    when GEMINI_API_KEY is configured, or falls back to deterministic parser.
+    Returns (ExtractedDocument, metadata_dict).
+    """
+    settings = get_settings()
+    t0 = time.perf_counter()
+
+    if settings.has_gemini_key:
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(
+                api_key=settings.gemini_api_key,
+                http_options=types.HttpOptions(timeout=25000),
+            )
+            contents: list[Any] = [
+                f"{EXTRACTION_SYSTEM_PROMPT}\n\nFilename: {filename}\n"
+            ]
+            if file_bytes and (
+                content_type.startswith("image/") or content_type == "application/pdf"
+            ):
+                contents.append(types.Part.from_bytes(data=file_bytes, mime_type=content_type))
+            if raw_text:
+                contents.append(f"Extracted text:\n{raw_text[:25000]}")
+
+            response = client.models.generate_content(
+                model=settings.gemini_model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ExtractedDocument,
+                    temperature=0.1,
+                ),
+            )
+            extracted = ExtractedDocument.model_validate_json(response.text)
+            usage = getattr(response, "usage_metadata", None)
+            prompt_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+            cand_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return extracted, {
+                "extraction_mode": "gemini",
+                "model_name": settings.gemini_model,
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": cand_tok,
+                "total_tokens": prompt_tok + cand_tok,
+                "latency_ms": latency_ms,
+            }
+        except Exception as exc:
+            logger.warning("Gemini extraction failed (%s); using deterministic fallback parser.", exc)
+
+    extracted = _fallback_extract_document(filename=filename, raw_text=raw_text)
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return extracted, {
+        "extraction_mode": "fallback",
+        "model_name": "deterministic-parser",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "latency_ms": latency_ms,
+    }
+

@@ -1,0 +1,146 @@
+from datetime import date
+from decimal import Decimal
+
+from app.agents.compliance import run_compliance_agent
+from app.db.models import Document, LineItem, Vendor
+from app.schemas.extraction import (
+    ExtractedDocument,
+    LineItemSchema,
+    TaxBreakdown,
+    VendorDetails,
+)
+
+
+def _sample_extracted(
+    invoice_number: str = "INV-100",
+    vendor_name: str = "Acme Cloud Ltd",
+    subtotal: str = "10000.00",
+    cgst: str = "900.00",
+    sgst: str = "900.00",
+    total_tax: str = "1800.00",
+    total_amount: str = "11800.00",
+    unit_price: str = "10000.00",
+    confidence: float = 0.95,
+) -> ExtractedDocument:
+    return ExtractedDocument(
+        document_type="invoice",
+        invoice_number=invoice_number,
+        invoice_date=date(2026, 8, 10),
+        due_date=date(2026, 9, 10),
+        payment_status="unpaid",
+        currency="INR",
+        vendor=VendorDetails(name=vendor_name, gstin="29AABCA1234F1Z5"),
+        line_items=[
+            LineItemSchema(
+                description="Cloud Hosting",
+                quantity=Decimal("1"),
+                unit_price=Decimal(unit_price),
+                tax_rate=Decimal("18.00"),
+                tax_amount=Decimal(total_tax),
+                line_total=Decimal(subtotal),
+            )
+        ],
+        tax_breakdown=TaxBreakdown(
+            cgst=Decimal(cgst),
+            sgst=Decimal(sgst),
+            igst=Decimal("0.00"),
+            other_tax=Decimal("0.00"),
+            total_tax=Decimal(total_tax),
+        ),
+        subtotal=Decimal(subtotal),
+        total_amount=Decimal(total_amount),
+        notes="Standard B2B cloud invoice",
+        confidence_score=confidence,
+    )
+
+
+def test_compliance_passes_valid_invoice(test_db):
+    db = test_db()
+    extracted = _sample_extracted()
+    report = run_compliance_agent(db, "doc-1", extracted)
+    assert report.passed is True
+    assert report.requires_human_review is False
+    assert report.math_verified is True
+    assert report.duplicate_detected is False
+    assert report.price_spike_detected is False
+    assert report.findings == []
+    db.close()
+
+
+def test_compliance_flags_math_and_tax_discrepancy(test_db):
+    db = test_db()
+    extracted = _sample_extracted(total_amount="15000.00")
+    report = run_compliance_agent(db, "doc-2", extracted)
+    assert report.passed is False
+    assert report.requires_human_review is True
+    assert report.math_verified is False
+    assert report.tax_discrepancy == Decimal("3200.00")
+    assert any(f.rule_code == "MATH_TOTAL_MISMATCH" for f in report.findings)
+    db.close()
+
+
+def test_compliance_flags_duplicate_invoice_and_price_spike(test_db):
+    from app.db.models import Company
+
+    db = test_db()
+    company = Company(id="comp-1", name="Test Corp")
+    db.add(company)
+    db.flush()
+
+    vendor = Vendor(company_id=company.id, name="Acme Cloud Ltd", normalized_name="acme cloud ltd")
+    db.add(vendor)
+    db.flush()
+
+    prev_doc = Document(
+        id="doc-prev",
+        company_id=company.id,
+        vendor_id=vendor.id,
+        filename="prev.pdf",
+        invoice_number="INV-100",
+        subtotal=Decimal("10000.00"),
+        total_tax=Decimal("1800.00"),
+        total_amount=Decimal("11800.00"),
+        status="approved",
+    )
+    db.add(prev_doc)
+    db.flush()
+    db.add(
+        LineItem(
+            document_id=prev_doc.id,
+            description="Cloud Hosting",
+            quantity=Decimal("1"),
+            unit_price=Decimal("10000.00"),
+            line_total=Decimal("10000.00"),
+        )
+    )
+    db.commit()
+
+    # Duplicate invoice number + huge price spike
+    extracted = _sample_extracted(
+        invoice_number="INV-100",
+        subtotal="30000.00",
+        cgst="2700.00",
+        sgst="2700.00",
+        total_tax="5400.00",
+        total_amount="35400.00",
+        unit_price="30000.00",
+    )
+    report = run_compliance_agent(db, "doc-new", extracted)
+    assert report.duplicate_detected is True
+    assert report.price_spike_detected is True
+    assert report.requires_human_review is True
+    codes = {f.rule_code for f in report.findings}
+    assert "DUPLICATE_INVOICE_NUMBER" in codes
+    assert "VENDOR_PRICE_SPIKE" in codes
+    assert "LINE_ITEM_PRICE_SPIKE" in codes
+    db.close()
+
+
+def test_compliance_flags_low_confidence(test_db):
+    db = test_db()
+    extracted = _sample_extracted(confidence=0.60)
+    report = run_compliance_agent(db, "doc-low", extracted)
+    assert report.requires_human_review is True
+    assert any(f.rule_code == "LOW_EXTRACTION_CONFIDENCE" for f in report.findings)
+    db.close()
+

@@ -1,0 +1,42 @@
+[project]
+name = "finaudit-backend"
+version = "0.1.0"
+description = "Autonomous Multi-Agent Financial Document & Audit Assistant (FinAudit AI)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "python-multipart>=0.0.17",
+    "sqlalchemy>=2.0.36",
+    "psycopg[binary]>=3.2.3",
+    "pgvector>=0.3.6",
+    "alembic>=1.14.0",
+    "celery>=5.4.0",
+    "redis>=5.2.0",
+    "langgraph>=0.2.50",
+    "langchain-core>=0.3.20",
+    "google-genai>=1.0.0",
+    "langfuse>=2.55.0",
+    "pypdf>=5.1.0",
+    "pillow>=10.4.0",
+    "sqlparse>=0.5.2",
+    "httpx>=0.27.2",
+    "numpy>=1.26.4",
+    "argon2-cffi>=23.1.0",
+    "PyJWT>=2.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "fakeredis>=2.26.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+
