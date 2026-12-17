@@ -232,9 +232,10 @@ async def batch_upload_documents(
 
         settings = get_settings()
         use_celery = settings.celery_task_always_eager
-        if not use_celery:
+        if not use_celery and celery_app.conf.broker_url not in {"memory://", ""}:
             try:
-                use_celery = bool(celery_app.control.ping(timeout=0.35))
+                if type(redis_svc.client).__name__ != "FakeRedis":
+                    use_celery = bool(celery_app.control.ping(timeout=0.35))
             except Exception:
                 use_celery = False
 

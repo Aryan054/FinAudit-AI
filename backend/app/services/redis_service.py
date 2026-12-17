@@ -23,7 +23,14 @@ def get_redis_client() -> redis.Redis:
         return _redis_client
 
     settings = get_settings()
-    client = redis.Redis.from_url(settings.redis_url, decode_responses=True, socket_connect_timeout=1.5)
+    redis_url = (settings.redis_url or "").strip()
+    if not redis_url:
+        import fakeredis
+
+        _redis_client = fakeredis.FakeRedis(decode_responses=True)
+        return _redis_client
+
+    client = redis.Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=1.0)
     try:
         client.ping()
         _redis_client = client
