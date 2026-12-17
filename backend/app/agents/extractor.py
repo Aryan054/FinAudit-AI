@@ -21,7 +21,7 @@ EXTRACTION_SYSTEM_PROMPT = """You are an expert financial document extraction ag
 Extract structured financial fields from the provided invoice, bank statement, or tax PDF into the strict JSON schema.
 Rules:
 1. Preserve exact numbers as printed on the document—do NOT silently fix math errors (the compliance agent checks math discrepancies).
-2. Extract GSTIN/Tax ID, invoice number, issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor details, line items, and CGST/SGST/IGST/other tax breakdowns.
+2. Extract GSTIN/Tax ID, invoice number, issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor details, line items, and CGST/SGST/IGST/other tax breakdowns (including declared tax percentage rates like CGST @ 9% -> cgst_rate=9, SGST @ 9% -> sgst_rate=9, IGST @ 18% -> igst_rate=18).
 3. Capture any unstructured remarks, payment terms, dispute notes, or audit annotations in `notes`.
 4. Set `confidence_score` between 0.0 and 1.0 honestly: lower it (< 0.80) if text is blurry, ambiguous, missing totals, or poorly scanned.
 """
@@ -43,9 +43,23 @@ def _parse_date(raw: str | None) -> date | None:
     if not raw:
         return None
     raw = raw.strip()
-    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y", "%d %B %Y"):
+    date_match = re.search(
+        r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}[-\s][A-Za-z]{3,9}[-\s]\d{4})",
+        raw,
+    )
+    candidate = date_match.group(1) if date_match else raw
+    for fmt in (
+        "%Y-%m-%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d-%b-%Y",
+        "%d-%B-%Y",
+    ):
         try:
-            return datetime.strptime(raw, fmt).date()
+            return datetime.strptime(candidate, fmt).date()
         except ValueError:
             continue
     return None
@@ -72,7 +86,19 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
     )
     if not vendor_match:
         vendor_match = re.search(r"Bank\s*[:\-]\s*(?:\r?\n\s*)?([^\n\r]+)", text, re.IGNORECASE)
-    vendor_name = vendor_match.group(1).strip() if vendor_match else f"Unknown Vendor ({filename})"
+    if vendor_match:
+        vendor_name = vendor_match.group(1).strip()
+    else:
+        first_line = next(
+            (
+                ln.strip()
+                for ln in text.splitlines()
+                if ln.strip()
+                and not re.match(r"^(?:tax\s+invoice|invoice|gstin|bill\s+to|date)\b", ln.strip(), re.IGNORECASE)
+            ),
+            "",
+        )
+        vendor_name = first_line or f"Unknown Vendor ({filename})"
 
     gstin_match = re.search(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1})\b", text)
     inv_match = re.search(
@@ -89,13 +115,33 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
     elif "eur" in lower or "€" in text:
         currency = "EUR"
 
-    subtotal_match = re.search(r"(?:Subtotal|Taxable\s*Value|Net\s*Amount)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
-    cgst_match = re.search(r"CGST(?:\s*\([^)]+\))?\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
-    sgst_match = re.search(r"SGST(?:\s*\([^)]+\))?\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
-    igst_match = re.search(r"IGST(?:\s*\([^)]+\))?\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
-    total_tax_match = re.search(r"(?:Total\s*Tax|GST\s*Total|Tax\s*Amount)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
+    subtotal_match = re.search(
+        r"(?:Subtotal(?:\s*/\s*Taxable\s*Value)?|Taxable\s*Value|Net\s*Amount)\s*(?:[:\-]|\s)\s*([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
+    cgst_match = re.search(
+        r"\bCGST(?:\s*(?:\([^)]+\)|@\s*\d+(?:\.\d+)?%))?\s*(?:[:\-]|\s)\s*([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
+    sgst_match = re.search(
+        r"\bSGST(?:\s*(?:\([^)]+\)|@\s*\d+(?:\.\d+)?%))?\s*(?:[:\-]|\s)\s*([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
+    igst_match = re.search(
+        r"\bIGST(?:\s*(?:\([^)]+\)|@\s*\d+(?:\.\d+)?%))?\s*(?:[:\-]|\s)\s*([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
+    total_tax_match = re.search(
+        r"(?:Total\s*Tax|GST\s*Total|Tax\s*Amount)\s*[:\-]\s*([^\n\r]+)",
+        text,
+        re.IGNORECASE,
+    )
     total_match = re.search(
-        r"(?:Grand\s*Total|Total\s*Amount|Invoice\s*Total|Amount\s*Due)\s*[:\-]\s*([^\n\r]+)",
+        r"(?:Grand\s*Total|Total\s*Amount(?:\s*Due)?|Invoice\s*Total|Amount\s*Due)\s*(?:[:\-]|\s)\s*([^\n\r]+)",
         text,
         re.IGNORECASE,
     )
@@ -103,6 +149,12 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
     cgst = _parse_decimal(cgst_match.group(1) if cgst_match else None)
     sgst = _parse_decimal(sgst_match.group(1) if sgst_match else None)
     igst = _parse_decimal(igst_match.group(1) if igst_match else None)
+    cgst_rate_m = re.search(r"\bCGST\s*(?:@|\(|at)?\s*(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
+    sgst_rate_m = re.search(r"\bSGST\s*(?:@|\(|at)?\s*(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
+    igst_rate_m = re.search(r"\bIGST\s*(?:@|\(|at)?\s*(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
+    cgst_rate = _parse_decimal(cgst_rate_m.group(1)) if cgst_rate_m else None
+    sgst_rate = _parse_decimal(sgst_rate_m.group(1)) if sgst_rate_m else None
+    igst_rate = _parse_decimal(igst_rate_m.group(1)) if igst_rate_m else None
     total_tax = _parse_decimal(total_tax_match.group(1) if total_tax_match else None)
     if total_tax == Decimal("0.00") and (cgst + sgst + igst) > Decimal("0.00"):
         total_tax = cgst + sgst + igst
@@ -135,6 +187,28 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
                 line_total=lt,
             )
         )
+
+    if not line_items:
+        # Also match tabular PDF rows like: "Laptop docking station 84718000 10 2,000.00 20,000.00"
+        for m in re.finditer(
+            r"^([A-Za-z][^\n\r]*?)\s+(\d{4,8})\s+(\d+(?:\.\d+)?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$",
+            text,
+            re.MULTILINE,
+        ):
+            qty = _parse_decimal(m.group(3), Decimal("1"))
+            unit_p = _parse_decimal(m.group(4))
+            lt = _parse_decimal(m.group(5))
+            line_items.append(
+                LineItemSchema(
+                    description=m.group(1).strip(),
+                    hsn_sac_code=m.group(2),
+                    quantity=qty,
+                    unit_price=unit_p,
+                    tax_rate=Decimal("0.00"),
+                    tax_amount=Decimal("0.00"),
+                    line_total=lt,
+                )
+            )
 
     if not line_items and subtotal > Decimal("0.00"):
         line_items.append(
@@ -185,6 +259,9 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
             igst=igst,
             other_tax=Decimal("0.00"),
             total_tax=total_tax,
+            cgst_rate=cgst_rate,
+            sgst_rate=sgst_rate,
+            igst_rate=igst_rate,
         ),
         subtotal=subtotal,
         total_amount=total_amount,

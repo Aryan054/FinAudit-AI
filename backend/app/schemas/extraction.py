@@ -31,6 +31,9 @@ class TaxBreakdown(BaseModel):
     igst: Decimal = Field(Decimal("0.00"), ge=0)
     other_tax: Decimal = Field(Decimal("0.00"), ge=0)
     total_tax: Decimal = Field(Decimal("0.00"), ge=0)
+    cgst_rate: Decimal | None = Field(None, ge=0, description="Declared CGST percentage rate if stated, e.g. 9.0")
+    sgst_rate: Decimal | None = Field(None, ge=0, description="Declared SGST percentage rate if stated, e.g. 9.0")
+    igst_rate: Decimal | None = Field(None, ge=0, description="Declared IGST percentage rate if stated, e.g. 18.0")
 
 
 class ExtractedDocument(BaseModel):

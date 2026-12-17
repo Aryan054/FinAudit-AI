@@ -209,6 +209,7 @@ def build_ingestion_graph(db: Session, trace_ctx: TraceContext | None = None):
             document_id=state["document_id"],
             extracted=extracted,
             company_id=state.get("company_id"),
+            raw_text=state.get("raw_text"),
         )
         doc = db.get(Document, state["document_id"])
         if doc is not None:

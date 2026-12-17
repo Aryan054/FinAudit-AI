@@ -144,3 +144,40 @@ def test_compliance_flags_low_confidence(test_db):
     assert any(f.rule_code == "LOW_EXTRACTION_CONFIDENCE" for f in report.findings)
     db.close()
 
+
+def test_compliance_flags_incorrect_gst_rate_calculation_even_when_totals_add_up(test_db):
+    db = test_db()
+    # DSI-2026-1042: Correct 9% CGST + 9% SGST on 30,000 -> 5,400 GST, 35,400 Total -> Approved
+    clean_extracted = _sample_extracted(
+        invoice_number="DSI-2026-1042",
+        subtotal="30000.00",
+        cgst="2700.00",
+        sgst="2700.00",
+        total_tax="5400.00",
+        total_amount="35400.00",
+        unit_price="30000.00",
+    )
+    clean_raw = "Subtotal / Taxable Value: 30,000.00\nCGST @ 9%: 2,700.00\nSGST @ 9%: 2,700.00\nInvoice Total: 35,400.00"
+    clean_report = run_compliance_agent(db, "doc-clean-dsi", clean_extracted, raw_text=clean_raw)
+    assert clean_report.passed is True
+    assert clean_report.requires_human_review is False
+
+    # DSI-2026-1043: Incorrect 9% CGST (2,400) + 9% SGST (2,400) on 30,000 -> 4,800 GST, 34,800 Total -> Needs Review
+    faulty_extracted = _sample_extracted(
+        invoice_number="DSI-2026-1043",
+        subtotal="30000.00",
+        cgst="2400.00",
+        sgst="2400.00",
+        total_tax="4800.00",
+        total_amount="34800.00",
+        unit_price="30000.00",
+    )
+    faulty_raw = "Subtotal / Taxable Value: 30,000.00\nCGST @ 9%: 2,400.00\nSGST @ 9%: 2,400.00\nInvoice Total: 34,800.00"
+    faulty_report = run_compliance_agent(db, "doc-faulty-dsi", faulty_extracted, raw_text=faulty_raw)
+    assert faulty_report.passed is False
+    assert faulty_report.requires_human_review is True
+    assert faulty_report.math_verified is False
+    assert faulty_report.tax_discrepancy == Decimal("600.00")
+    assert any(f.rule_code == "GST_RATE_CALCULATION_MISMATCH" for f in faulty_report.findings)
+    db.close()
+
