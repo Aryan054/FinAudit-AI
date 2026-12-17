@@ -40,6 +40,18 @@ app.include_router(analytics.router, prefix=settings.api_prefix)
 app.include_router(demo.router, prefix=settings.api_prefix)
 
 
+@app.get("/")
+def root():
+    return {
+        "status": "ok",
+        "app": settings.app_name,
+        "environment": settings.environment,
+        "docs": "/docs",
+        "health": "/health",
+        "api_prefix": settings.api_prefix,
+    }
+
+
 @app.get("/health")
 def health_check():
     return {
