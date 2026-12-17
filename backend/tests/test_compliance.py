@@ -181,3 +181,39 @@ def test_compliance_flags_incorrect_gst_rate_calculation_even_when_totals_add_up
     assert any(f.rule_code == "GST_RATE_CALCULATION_MISMATCH" for f in faulty_report.findings)
     db.close()
 
+
+def test_compliance_flags_missing_vendor_gstin_on_invoice_and_ignores_buyer_gstin(test_db):
+    from app.agents.extractor import _fallback_extract_document
+
+    db = test_db()
+    extracted = _sample_extracted(invoice_number="INV-NO-GSTIN-01")
+    extracted.vendor.gstin = None
+
+    report = run_compliance_agent(db, "doc-no-gstin", extracted)
+    assert report.passed is False
+    assert report.requires_human_review is True
+    assert any(f.rule_code == "MISSING_VENDOR_GSTIN" for f in report.findings)
+
+    # Non-invoice documents (e.g. bank statements) should not require a vendor GSTIN
+    bank_stmt = _sample_extracted(invoice_number="STMT-01")
+    bank_stmt.document_type = "bank_statement"
+    bank_stmt.vendor.gstin = None
+    stmt_report = run_compliance_agent(db, "doc-bank-stmt", bank_stmt)
+    assert stmt_report.passed is True
+    assert stmt_report.requires_human_review is False
+
+    # Fallback extractor must not copy the buyer's GSTIN under Bill To when vendor GSTIN is missing
+    raw_invoice = (
+        "DEMO SUPPLIES INDIA PRIVATE LIMITED\n"
+        "Invoice Number: INV-NO-GSTIN-02\n"
+        "Bill To\n"
+        "Sample Buyer Technologies Private Limited\n"
+        "GSTIN: 27AAECS5678F1Z2\n"
+        "Subtotal: 10000.00\n"
+        "Total Tax: 1800.00\n"
+        "Invoice Total: 11800.00\n"
+    )
+    parsed = _fallback_extract_document("missing_gstin.pdf", raw_invoice)
+    assert parsed.vendor.gstin is None
+    db.close()
+

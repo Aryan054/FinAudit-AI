@@ -365,6 +365,20 @@ def run_compliance_agent(
             )
         )
 
+    vendor_gstin = (extracted.vendor.gstin or "").strip()
+    if extracted.document_type == "invoice" and vendor_gstin.upper() in {"", "N/A", "NA", "NONE", "NULL", "-"}:
+        findings.append(
+            FindingItem(
+                rule_code="MISSING_VENDOR_GSTIN",
+                severity="high",
+                message="Vendor GSTIN is missing on invoice; manual review required before approval.",
+                details={
+                    "vendor_name": extracted.vendor.name,
+                    "document_type": extracted.document_type,
+                },
+            )
+        )
+
     requires_human_review = len(findings) > 0
     passed = not requires_human_review
 

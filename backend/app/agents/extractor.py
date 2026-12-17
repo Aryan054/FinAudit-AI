@@ -21,7 +21,7 @@ EXTRACTION_SYSTEM_PROMPT = """You are an expert financial document extraction ag
 Extract structured financial fields from the provided invoice, bank statement, or tax PDF into the strict JSON schema.
 Rules:
 1. Preserve exact numbers as printed on the document—do NOT silently fix math errors (the compliance agent checks math discrepancies).
-2. Extract GSTIN/Tax ID, invoice number, issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor details, line items, and CGST/SGST/IGST/other tax breakdowns (including declared tax percentage rates like CGST @ 9% -> cgst_rate=9, SGST @ 9% -> sgst_rate=9, IGST @ 18% -> igst_rate=18).
+2. Extract the VENDOR/SUPPLIER/ISSUER GSTIN into `vendor.gstin` (never copy the buyer / "Bill To" / "Billed To" GSTIN into `vendor.gstin`; leave `vendor.gstin` null if absent), plus invoice number, issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor details, line items, and CGST/SGST/IGST/other tax breakdowns (including declared tax percentage rates like CGST @ 9% -> cgst_rate=9, SGST @ 9% -> sgst_rate=9, IGST @ 18% -> igst_rate=18).
 3. Capture any unstructured remarks, payment terms, dispute notes, or audit annotations in `notes`.
 4. Set `confidence_score` between 0.0 and 1.0 honestly: lower it (< 0.80) if text is blurry, ambiguous, missing totals, or poorly scanned.
 """
@@ -100,7 +100,10 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
         )
         vendor_name = first_line or f"Unknown Vendor ({filename})"
 
-    gstin_match = re.search(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1})\b", text)
+    # Only search for vendor GSTIN before any buyer ("Bill To" / "Billed To" / "Ship To") section
+    buyer_split = re.split(r"\b(?:Bill\s*To|Billed\s*To|Ship\s*To|Buyer)\b", text, maxsplit=1, flags=re.IGNORECASE)
+    vendor_section = buyer_split[0] if buyer_split else text
+    gstin_match = re.search(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1})\b", vendor_section)
     inv_match = re.search(
         r"(?:Invoice\s*(?:No|Number|#)|Statement\s*No|Ref(?:erence)?\s*No)\s*[:\-]\s*([A-Za-z0-9\-_/]+)",
         text,

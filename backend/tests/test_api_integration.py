@@ -5,7 +5,7 @@ def test_end_to_end_api_upload_hitl_and_observability(client, auth_headers):
 
     # Multi-file batch upload: 1 clean + 1 anomalous
     clean_bytes = (
-        b"Vendor: Alpha Supplies\nInvoice Number: ALP-001\nInvoice Date: 2026-08-01\n"
+        b"Vendor: Alpha Supplies\nGSTIN: 29AABCA1234F1Z5\nInvoice Number: ALP-001\nInvoice Date: 2026-08-01\n"
         b"Subtotal: 5000\nCGST: 450\nSGST: 450\nTotal Tax: 900\nGrand Total: 5900\n"
         b"Notes: Clean supplies invoice.\nConfidence: 0.95\n"
     )
