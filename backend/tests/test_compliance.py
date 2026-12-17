@@ -217,3 +217,46 @@ def test_compliance_flags_missing_vendor_gstin_on_invoice_and_ignores_buyer_gsti
     assert parsed.vendor.gstin is None
     db.close()
 
+
+def test_compliance_flags_invalid_gstin_format_and_duplicate_file_hash(test_db):
+    from app.db.models import Company
+
+    db = test_db()
+    company = Company(id="comp-dup-1", name="Dup Corp")
+    db.add(company)
+    db.flush()
+
+    existing = Document(
+        id="doc-orig-hash",
+        company_id=company.id,
+        filename="orig.pdf",
+        file_sha256="deadbeef1234",
+        invoice_number="INV-ORIG-1",
+        total_amount=Decimal("11800.00"),
+        status="approved",
+    )
+    db.add(existing)
+    db.commit()
+
+    # Same SHA-256 even with a different extracted invoice number should trigger DUPLICATE_FILE_HASH
+    new_doc = Document(
+        id="doc-dup-hash",
+        company_id=company.id,
+        filename="copy.pdf",
+        file_sha256="deadbeef1234",
+        invoice_number="INV-OTHER-2",
+        total_amount=Decimal("11800.00"),
+        status="processing",
+    )
+    db.add(new_doc)
+    db.commit()
+
+    extracted = _sample_extracted(invoice_number="INV-OTHER-2")
+    extracted.vendor.gstin = "BAD-GSTIN-123"
+    report = run_compliance_agent(db, new_doc.id, extracted, company_id=company.id)
+    codes = {f.rule_code for f in report.findings}
+    assert "DUPLICATE_FILE_HASH" in codes
+    assert "INVALID_VENDOR_GSTIN_FORMAT" in codes
+    assert report.requires_human_review is True
+    db.close()
+

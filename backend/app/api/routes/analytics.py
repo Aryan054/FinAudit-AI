@@ -21,6 +21,17 @@ from app.services.observability import is_langfuse_configured
 
 router = APIRouter(prefix="/analytics", tags=["Analytics & Observability"])
 
+DUPLICATE_RULE_CODES = {"DUPLICATE_INVOICE_NUMBER", "DUPLICATE_FILE_HASH"}
+
+
+def _is_unresolved_duplicate(doc: Document) -> bool:
+    if doc.status == "rejected":
+        return True
+    return any(
+        not af.resolved and af.rule_code in DUPLICATE_RULE_CODES
+        for af in (doc.audit_findings or [])
+    )
+
 
 @router.get("/overview", response_model=DashboardOverviewResponse)
 def get_dashboard_overview(
@@ -53,11 +64,14 @@ def get_dashboard_overview(
         )
         or 0
     )
-    total_val = db.scalar(
-        select(func.coalesce(func.sum(Document.total_amount), 0)).where(
-            Document.company_id == cid, Document.status != "rejected"
-        )
-    ) or Decimal("0.00")
+    all_active_docs = db.scalars(
+        select(Document)
+        .options(joinedload(Document.vendor), joinedload(Document.audit_findings))
+        .where(Document.company_id == cid, Document.status != "rejected")
+    ).unique().all()
+    non_dup_docs = [d for d in all_active_docs if not _is_unresolved_duplicate(d)]
+
+    total_val = sum((d.total_amount or Decimal("0.00") for d in non_dup_docs), Decimal("0.00"))
     total_disc = db.scalar(
         select(func.coalesce(func.sum(Document.tax_discrepancy), 0)).where(
             Document.company_id == cid
@@ -74,40 +88,31 @@ def get_dashboard_overview(
     )
 
     today = date.today()
-    overdue_filter = (
-        (Document.company_id == cid)
-        & (Document.status != "rejected")
-        & (
-            (Document.payment_status == "overdue")
-            | (
-                (Document.payment_status == "unpaid")
-                & (Document.due_date.is_not(None))
-                & (Document.due_date < today)
-            )
-        )
-    )
-    overdue_count = db.scalar(select(func.count(Document.id)).where(overdue_filter)) or 0
-    overdue_value = db.scalar(
-        select(func.coalesce(func.sum(Document.total_amount), 0)).where(overdue_filter)
-    ) or Decimal("0.00")
+    overdue_docs = [
+        d
+        for d in non_dup_docs
+        if d.payment_status == "overdue"
+        or (d.payment_status == "unpaid" and d.due_date is not None and d.due_date < today)
+    ]
+    overdue_count = len(overdue_docs)
+    overdue_value = sum((d.total_amount or Decimal("0.00") for d in overdue_docs), Decimal("0.00"))
 
-    vendor_rows = db.execute(
-        select(
-            Vendor.name.label("vendor"),
-            func.count(Document.id).label("documents"),
-            func.coalesce(func.sum(Document.total_amount), 0).label("total_amount"),
-            func.coalesce(func.sum(Document.tax_discrepancy), 0).label("tax_discrepancy"),
+    vendor_agg: dict[str, dict] = {}
+    for d in non_dup_docs:
+        if not d.vendor:
+            continue
+        vname = d.vendor.name
+        entry = vendor_agg.setdefault(
+            vname,
+            {"vendor": vname, "documents": 0, "total_amount": 0.0, "tax_discrepancy": 0.0},
         )
-        .join(Document, Document.vendor_id == Vendor.id)
-        .where(
-            Document.company_id == cid,
-            Vendor.company_id == cid,
-            Document.status != "rejected",
-        )
-        .group_by(Vendor.name)
-        .order_by(func.sum(Document.total_amount).desc())
-        .limit(10)
-    ).all()
+        entry["documents"] += 1
+        entry["total_amount"] += float(d.total_amount or 0)
+        entry["tax_discrepancy"] += float(d.tax_discrepancy or 0)
+
+    vendor_breakdown = sorted(
+        vendor_agg.values(), key=lambda x: x["total_amount"], reverse=True
+    )[:10]
 
     status_rows = db.execute(
         select(Document.status.label("status"), func.count(Document.id).label("count"))
@@ -115,13 +120,10 @@ def get_dashboard_overview(
         .group_by(Document.status)
     ).all()
 
-    docs_for_monthly = db.scalars(
-        select(Document).where(Document.company_id == cid, Document.status != "rejected")
-    ).all()
     monthly_map: dict[str, dict] = defaultdict(
         lambda: {"total_amount": 0.0, "total_tax": 0.0, "count": 0}
     )
-    for d in docs_for_monthly:
+    for d in non_dup_docs:
         ref_date = d.invoice_date or (d.created_at.date() if d.created_at else today)
         month_key = ref_date.strftime("%Y-%m")
         monthly_map[month_key]["total_amount"] += float(d.total_amount or 0)
@@ -148,15 +150,7 @@ def get_dashboard_overview(
         total_audited_value=Decimal(str(total_val)),
         total_tax_discrepancy=Decimal(str(total_disc)),
         avg_confidence=round(float(avg_conf), 3),
-        vendor_breakdown=[
-            {
-                "vendor": r.vendor,
-                "documents": r.documents,
-                "total_amount": float(r.total_amount),
-                "tax_discrepancy": float(r.tax_discrepancy),
-            }
-            for r in vendor_rows
-        ],
+        vendor_breakdown=vendor_breakdown,
         monthly_spending=monthly_spending,
         status_breakdown=[{"status": r.status, "count": r.count} for r in status_rows],
     )
@@ -179,7 +173,7 @@ def get_vendor_analytics(
     items: list[VendorAnalyticsItem] = []
     for v in vendors:
         company_docs = [d for d in v.documents if d.company_id == current_user.company_id]
-        docs = [d for d in company_docs if d.status != "rejected"]
+        docs = [d for d in company_docs if not _is_unresolved_duplicate(d)]
         total_spend = sum((d.total_amount or Decimal("0.00") for d in docs), Decimal("0.00"))
         overdue_docs = [
             d

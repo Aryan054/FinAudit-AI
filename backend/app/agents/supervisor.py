@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -28,11 +29,23 @@ logger = logging.getLogger(__name__)
 _checkpointer = SQLAlchemyCheckpointSaver()
 
 
+def _canonical_vendor_name(name: str) -> str:
+    cleaned = re.sub(r"[.,]+", " ", name.strip().lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _upsert_vendor(db: Session, company_id: str, extracted: ExtractedDocument) -> Vendor:
-    norm = extracted.vendor.name.strip().lower()
-    vendor = db.scalar(
-        select(Vendor).where(Vendor.company_id == company_id, Vendor.normalized_name == norm)
-    )
+    norm = _canonical_vendor_name(extracted.vendor.name)
+    gstin_clean = (extracted.vendor.gstin or "").strip().upper() or None
+    vendor = None
+    if gstin_clean:
+        vendor = db.scalar(
+            select(Vendor).where(Vendor.company_id == company_id, Vendor.gstin == gstin_clean)
+        )
+    if vendor is None:
+        vendor = db.scalar(
+            select(Vendor).where(Vendor.company_id == company_id, Vendor.normalized_name == norm)
+        )
     if vendor is None:
         try:
             with db.begin_nested():
@@ -40,7 +53,7 @@ def _upsert_vendor(db: Session, company_id: str, extracted: ExtractedDocument) -
                     company_id=company_id,
                     name=extracted.vendor.name.strip(),
                     normalized_name=norm,
-                    gstin=extracted.vendor.gstin,
+                    gstin=gstin_clean,
                     tax_id=extracted.vendor.tax_id,
                     email=extracted.vendor.email,
                     address=extracted.vendor.address,
@@ -54,8 +67,8 @@ def _upsert_vendor(db: Session, company_id: str, extracted: ExtractedDocument) -
             if vendor is None:
                 raise
     else:
-        if extracted.vendor.gstin and not vendor.gstin:
-            vendor.gstin = extracted.vendor.gstin
+        if gstin_clean and not vendor.gstin:
+            vendor.gstin = gstin_clean
         if extracted.vendor.email and not vendor.email:
             vendor.email = extracted.vendor.email
     return vendor

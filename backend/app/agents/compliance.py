@@ -12,6 +12,13 @@ from app.schemas.audit import ComplianceReport, FindingItem
 from app.schemas.extraction import ExtractedDocument
 
 
+GSTIN_REGEX = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$")
+
+
+def _normalize_invoice_number(inv: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", inv.strip().lower())
+
+
 def _extract_declared_rate(raw_text: str | None, label: str) -> Decimal | None:
     if not raw_text:
         return None
@@ -231,21 +238,33 @@ def run_compliance_agent(
 
     tax_discrepancy = max(total_diff, tax_component_diff, gst_rate_discrepancy)
 
-    # 2. Duplicate invoice number detection in PostgreSQL (scoped by company_id)
+    # 2. Duplicate invoice number & file hash detection in PostgreSQL (scoped by company_id)
+    current_doc = db.get(Document, document_id)
     if extracted.invoice_number:
+        norm_inv = _normalize_invoice_number(extracted.invoice_number)
         dup_filters = [
             Document.id != document_id,
-            func.lower(Document.invoice_number) == extracted.invoice_number.strip().lower(),
+            Document.invoice_number.is_not(None),
             Document.status != "rejected",
         ]
         if company_id:
             dup_filters.append(Document.company_id == company_id)
+        if current_doc is not None and current_doc.created_at is not None:
+            dup_filters.append(
+                (Document.created_at < current_doc.created_at)
+                | ((Document.created_at == current_doc.created_at) & (Document.id < document_id))
+            )
         dup_stmt = (
             select(Document.id, Document.invoice_number, Vendor.name)
             .outerjoin(Vendor, Vendor.id == Document.vendor_id)
             .where(*dup_filters)
         )
-        duplicates = db.execute(dup_stmt).all()
+        candidates = db.execute(dup_stmt).all()
+        duplicates = [
+            d
+            for d in candidates
+            if d.invoice_number and _normalize_invoice_number(d.invoice_number) == norm_inv
+        ]
         if duplicates:
             duplicate_detected = True
             findings.append(
@@ -259,6 +278,37 @@ def run_compliance_agent(
                     details={
                         "invoice_number": extracted.invoice_number,
                         "existing_document_ids": [d.id for d in duplicates],
+                    },
+                )
+            )
+
+    if current_doc is not None and current_doc.file_sha256:
+        hash_filters = [
+            Document.id != document_id,
+            Document.file_sha256 == current_doc.file_sha256,
+            Document.status != "rejected",
+        ]
+        if company_id:
+            hash_filters.append(Document.company_id == company_id)
+        if current_doc.created_at is not None:
+            hash_filters.append(
+                (Document.created_at < current_doc.created_at)
+                | ((Document.created_at == current_doc.created_at) & (Document.id < document_id))
+            )
+        hash_dups = db.execute(select(Document.id, Document.filename).where(*hash_filters)).all()
+        if hash_dups and not duplicate_detected:
+            duplicate_detected = True
+            findings.append(
+                FindingItem(
+                    rule_code="DUPLICATE_FILE_HASH",
+                    severity="critical",
+                    message=(
+                        f"Exact duplicate file content (SHA-256) already uploaded as "
+                        f"'{hash_dups[0].filename}' (document {hash_dups[0].id})."
+                    ),
+                    details={
+                        "file_sha256": current_doc.file_sha256,
+                        "existing_document_ids": [d.id for d in hash_dups],
                     },
                 )
             )
@@ -375,6 +425,23 @@ def run_compliance_agent(
                 details={
                     "vendor_name": extracted.vendor.name,
                     "document_type": extracted.document_type,
+                },
+            )
+        )
+    elif (
+        extracted.document_type == "invoice"
+        and extracted.currency.upper() == "INR"
+        and vendor_gstin
+        and not GSTIN_REGEX.match(vendor_gstin.upper())
+    ):
+        findings.append(
+            FindingItem(
+                rule_code="INVALID_VENDOR_GSTIN_FORMAT",
+                severity="medium",
+                message=f"Vendor GSTIN '{vendor_gstin}' does not match standard 15-character Indian GSTIN format.",
+                details={
+                    "vendor_name": extracted.vendor.name,
+                    "gstin": vendor_gstin,
                 },
             )
         )
