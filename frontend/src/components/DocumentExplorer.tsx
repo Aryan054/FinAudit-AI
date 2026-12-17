@@ -36,6 +36,13 @@ export function DocumentExplorer({ documents }: { documents: DocumentOut[] }) {
           <tbody>
             {documents.map((doc) => {
               const disc = Number(doc.tax_discrepancy || 0);
+              const isDuplicate =
+                doc.status !== "rejected" &&
+                doc.audit_findings.some(
+                  (af) =>
+                    !af.resolved &&
+                    (af.rule_code === "DUPLICATE_INVOICE_NUMBER" || af.rule_code === "DUPLICATE_FILE_HASH")
+                );
               return (
                 <tr
                   key={doc.id}
@@ -63,6 +70,11 @@ export function DocumentExplorer({ documents }: { documents: DocumentOut[] }) {
                   </td>
                   <td>
                     <span className={`badge badge-${doc.status}`}>{doc.status}</span>
+                    {isDuplicate && (
+                      <span className="badge badge-critical" style={{ marginLeft: 6 }}>
+                        duplicate
+                      </span>
+                    )}
                   </td>
                 </tr>
               );

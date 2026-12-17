@@ -37,7 +37,18 @@ export function VendorDirectory({ vendors }: { vendors: VendorAnalyticsItem[] })
               >
                 <td style={{ fontWeight: 600 }}>{v.vendor_name}</td>
                 <td style={{ fontFamily: "monospace", fontSize: 12 }}>{v.gstin || "—"}</td>
-                <td>{v.invoice_count}</td>
+                <td>
+                  {v.invoice_count}
+                  {(v.duplicate_count ?? 0) > 0 && (
+                    <span
+                      className="badge badge-critical"
+                      style={{ marginLeft: 6 }}
+                      title="Unresolved duplicates excluded from total spend"
+                    >
+                      {v.duplicate_count} dup excluded
+                    </span>
+                  )}
+                </td>
                 <td style={{ fontWeight: 700 }}>
                   ₹{Number(v.total_spend).toLocaleString("en-IN")}
                 </td>
@@ -105,6 +116,11 @@ export function VendorDirectory({ vendors }: { vendors: VendorAnalyticsItem[] })
                     <td>{inv.findings_count}</td>
                     <td>
                       <span className={`badge badge-${inv.status}`}>{inv.status}</span>
+                      {inv.is_duplicate && (
+                        <span className="badge badge-critical" style={{ marginLeft: 6 }}>
+                          duplicate
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}

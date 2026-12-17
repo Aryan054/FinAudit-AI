@@ -177,6 +177,7 @@ class VendorAnalyticsItem(BaseModel):
     vendor_name: str
     gstin: str | None = None
     invoice_count: int
+    duplicate_count: int = 0
     total_spend: Decimal
     overdue_count: int
     overdue_value: Decimal

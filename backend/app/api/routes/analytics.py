@@ -173,6 +173,11 @@ def get_vendor_analytics(
     items: list[VendorAnalyticsItem] = []
     for v in vendors:
         company_docs = [d for d in v.documents if d.company_id == current_user.company_id]
+        dup_docs = [
+            d
+            for d in company_docs
+            if d.status != "rejected" and _is_unresolved_duplicate(d)
+        ]
         docs = [d for d in company_docs if not _is_unresolved_duplicate(d)]
         total_spend = sum((d.total_amount or Decimal("0.00") for d in docs), Decimal("0.00"))
         overdue_docs = [
@@ -197,6 +202,7 @@ def get_vendor_analytics(
                 vendor_name=v.name,
                 gstin=v.gstin,
                 invoice_count=len(company_docs),
+                duplicate_count=len(dup_docs),
                 total_spend=total_spend,
                 overdue_count=len(overdue_docs),
                 overdue_value=overdue_val,
@@ -212,6 +218,7 @@ def get_vendor_analytics(
                         "total_amount": float(d.total_amount or 0),
                         "status": d.status,
                         "findings_count": len(d.audit_findings),
+                        "is_duplicate": d.status != "rejected" and _is_unresolved_duplicate(d),
                     }
                     for d in recent
                 ],

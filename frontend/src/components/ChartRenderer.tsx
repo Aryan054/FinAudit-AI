@@ -52,6 +52,19 @@ function formatTooltipValue(value: unknown, currency: boolean): string {
   return currency ? `₹${num.toLocaleString("en-IN")}` : num.toLocaleString("en-IN");
 }
 
+function formatSeriesLabel(key: string): string {
+  const labels: Record<string, string> = {
+    total_amount: "Total Amount",
+    total_spend: "Total Spend",
+    total_tax: "Total Tax",
+    total_tax_discrepancy: "Tax Discrepancy",
+    tax_discrepancy: "Tax Discrepancy",
+    count: "Documents",
+    finding_count: "Findings",
+  };
+  return labels[key] || key.replace(/_/g, " ");
+}
+
 function formatXAxisTick(value: unknown, xKey: string): string {
   const str = String(value ?? "");
   if (xKey === "month" && /^\d{4}-\d{2}$/.test(str)) {
@@ -78,6 +91,8 @@ export function ChartRenderer({ chart }: { chart: ChartSpec }) {
   const xKey = chart.x_key || Object.keys(chart.data[0])[0];
   const yKey = chart.y_key || Object.keys(chart.data[0])[1] || xKey;
   const currency = isCurrencyMetric(yKey);
+  const seriesLabel = formatSeriesLabel(yKey);
+  const angleBars = chart.type === "bar" && chart.data.length > 4;
 
   const pieData =
     chart.type === "pie"
@@ -111,7 +126,7 @@ export function ChartRenderer({ chart }: { chart: ChartSpec }) {
                 contentStyle={TOOLTIP_STYLE}
                 itemStyle={{ color: "#f1f5f9" }}
                 labelFormatter={(label) => formatXAxisTick(label, xKey)}
-                formatter={(val: unknown) => [formatTooltipValue(val, currency), yKey]}
+                formatter={(val: unknown) => [formatTooltipValue(val, currency), seriesLabel]}
               />
               <Line type="monotone" dataKey={yKey} stroke="#22d3ee" strokeWidth={2.5} dot={{ r: 5 }} />
             </LineChart>
@@ -138,14 +153,16 @@ export function ChartRenderer({ chart }: { chart: ChartSpec }) {
               <Legend wrapperStyle={{ fontSize: 12, color: "#94a3b8" }} />
             </PieChart>
           ) : (
-            <BarChart data={chart.data} margin={{ top: 8, right: 16, left: 8, bottom: 18 }}>
+            <BarChart data={chart.data} margin={{ top: 8, right: 16, left: 8, bottom: angleBars ? 24 : 14 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.12)" />
               <XAxis
                 dataKey={xKey}
                 stroke="#94a3b8"
                 fontSize={11}
                 interval={0}
-                height={44}
+                angle={angleBars ? -20 : 0}
+                textAnchor={angleBars ? "end" : "middle"}
+                height={angleBars ? 66 : 42}
                 tickFormatter={(v) => formatXAxisTick(v, xKey)}
               />
               <YAxis
@@ -157,7 +174,7 @@ export function ChartRenderer({ chart }: { chart: ChartSpec }) {
               <Tooltip
                 contentStyle={TOOLTIP_STYLE}
                 itemStyle={{ color: "#f1f5f9" }}
-                formatter={(val: unknown) => [formatTooltipValue(val, currency), yKey]}
+                formatter={(val: unknown) => [formatTooltipValue(val, currency), seriesLabel]}
               />
               <Bar dataKey={yKey} fill="#6366f1" radius={[6, 6, 0, 0]} />
             </BarChart>

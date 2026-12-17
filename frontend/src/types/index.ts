@@ -171,6 +171,7 @@ export interface VendorAnalyticsItem {
   vendor_name: string;
   gstin?: string | null;
   invoice_count: number;
+  duplicate_count?: number;
   total_spend: string | number;
   overdue_count: number;
   overdue_value: string | number;
@@ -185,6 +186,7 @@ export interface VendorAnalyticsItem {
     total_amount: number;
     status: string;
     findings_count: number;
+    is_duplicate?: boolean;
   }[];
 }
 
