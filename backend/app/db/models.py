@@ -21,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    type_coerce,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
@@ -33,6 +34,11 @@ class EmbeddingVector(TypeDecorator):
 
     impl = JSON
     cache_ok = True
+
+    class comparator_factory(TypeDecorator.Comparator):
+        def cosine_distance(self, other):
+            vec_type = Vector(self.type.dimensions)
+            return type_coerce(self.expr, vec_type).cosine_distance(other)
 
     def __init__(self, dimensions: int = 768):
         super().__init__()

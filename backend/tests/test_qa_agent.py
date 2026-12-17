@@ -29,3 +29,12 @@ def test_qa_agent_q3_tax_discrepancy_and_overdue_over_50k(client, auth_headers):
     assert all(a > 50000 for a in amounts)
     assert body2["trace_id"] is not None
 
+
+def test_pgvector_embedding_comparator_compiles_for_postgresql():
+    from sqlalchemy.dialects import postgresql
+    from app.db.models import DocumentNoteEmbedding
+
+    expr = DocumentNoteEmbedding.embedding.cosine_distance([0.0] * 768)
+    compiled = str(expr.compile(dialect=postgresql.dialect()))
+    assert "<=>" in compiled
+
