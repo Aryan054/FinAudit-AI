@@ -10,12 +10,18 @@ import type {
   VendorAnalyticsItem,
 } from "../types";
 
-const rawApiBase = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
-const BASE = rawApiBase
-  ? rawApiBase.endsWith("/api/v1")
-    ? rawApiBase
-    : `${rawApiBase}/api/v1`
-  : "/api/v1";
+function resolveApiBase(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (!raw) return "/api/v1";
+
+  const withScheme = /^https?:\/\//i.test(raw)
+    ? raw
+    : `${/^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(raw) ? "http" : "https"}://${raw}`;
+
+  return withScheme.endsWith("/api/v1") ? withScheme : `${withScheme}/api/v1`;
+}
+
+const BASE = resolveApiBase();
 
 const ACCESS_KEY = "finaudit_access_token";
 const REFRESH_KEY = "finaudit_refresh_token";
@@ -112,12 +118,18 @@ async function authFetch(input: string, init: RequestInit = {}, retry = true): P
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const errText = await res.text();
+    let message = errText || `HTTP ${res.status}`;
     try {
       const parsed = JSON.parse(errText);
-      throw new Error(parsed.detail || errText || `HTTP ${res.status}`);
+      if (parsed && typeof parsed.detail === "string") {
+        message = parsed.detail;
+      } else if (parsed && Array.isArray(parsed.detail) && parsed.detail[0]?.msg) {
+        message = String(parsed.detail[0].msg);
+      }
     } catch {
-      throw new Error(errText || `HTTP ${res.status}`);
+      // Non-JSON error body
     }
+    throw new Error(message);
   }
   return res.json() as Promise<T>;
 }

@@ -16,7 +16,15 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!assets/).*)",
+      "source": "/api/(.*)",
+      "destination": "https://finaudit-ai-vrzj.onrender.com/api/$1"
+    },
+    {
+      "source": "/health",
+      "destination": "https://finaudit-ai-vrzj.onrender.com/health"
+    },
+    {
+      "source": "/((?!api/|assets/|health).*)",
       "destination": "/index.html"
     }
   ]
