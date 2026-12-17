@@ -10,7 +10,12 @@ import type {
   VendorAnalyticsItem,
 } from "../types";
 
-const BASE = "/api/v1";
+const rawApiBase = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+const BASE = rawApiBase
+  ? rawApiBase.endsWith("/api/v1")
+    ? rawApiBase
+    : `${rawApiBase}/api/v1`
+  : "/api/v1";
 
 const ACCESS_KEY = "finaudit_access_token";
 const REFRESH_KEY = "finaudit_refresh_token";

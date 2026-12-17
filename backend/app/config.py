@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +27,18 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "sqlite:///./finaudit_dev.db"
     readonly_database_url: str = ""
+
+    @field_validator("database_url", "readonly_database_url", mode="before")
+    @classmethod
+    def _normalize_postgres_driver(cls, value: str) -> str:
+        if not isinstance(value, str):
+            return value
+        trimmed = value.strip()
+        if trimmed.startswith("postgres://"):
+            return "postgresql+psycopg://" + trimmed[len("postgres://") :]
+        if trimmed.startswith("postgresql://"):
+            return "postgresql+psycopg://" + trimmed[len("postgresql://") :]
+        return trimmed
 
     # Redis & Celery
     redis_url: str = "redis://localhost:6379/0"
@@ -57,6 +70,16 @@ class Settings(BaseSettings):
 
     # File Storage
     upload_dir: str = "./uploads"
+
+    # CORS
+    cors_origins: str = "*"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        raw = (self.cors_origins or "*").strip()
+        if not raw or raw == "*":
+            return ["*"]
+        return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
 
     @property
     def effective_readonly_database_url(self) -> str:
