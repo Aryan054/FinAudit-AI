@@ -30,6 +30,8 @@ services:
   backend:
     build:
       context: ./backend
+      target: api
+    image: finaudit-backend:latest
     container_name: finaudit-backend
     env_file:
       - .env.example
@@ -56,12 +58,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
   celery-worker:
-    build:
-      context: ./backend
+    image: finaudit-backend:latest
     container_name: finaudit-celery-worker
     env_file:
       - .env.example
@@ -82,7 +88,7 @@ services:
     volumes:
       - uploads_data:/app/uploads
     depends_on:
-      postgres:
+      backend:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -91,6 +97,7 @@ services:
   frontend:
     build:
       context: ./frontend
+      target: dev
     container_name: finaudit-frontend
     environment:
       VITE_API_PROXY: http://backend:8000

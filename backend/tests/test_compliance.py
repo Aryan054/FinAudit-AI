@@ -260,3 +260,56 @@ def test_compliance_flags_invalid_gstin_format_and_duplicate_file_hash(test_db):
     assert report.requires_human_review is True
     db.close()
 
+
+def test_bank_statement_reconciliation_skips_line_items_check_and_flags_balance_mismatch(test_db):
+    from app.agents.extractor import _fallback_extract_document
+
+    db = test_db()
+
+    clean_raw = """BANK STATEMENT
+Demo National Bank | Statement DB-TEST-3001
+Opening Balance ₹250,000.00
+Total Credits ₹150,000.00
+Total Debits ₹89,000.00
+Closing Balance ₹311,000.00
+01 Dec | Opening ₹250,000.00
+05 Dec | Customer receipt | Credit ₹100,000.00
+08 Dec | Vendor payment | Debit ₹59,000.00
+10 Dec | Office rent | Debit ₹30,000.00
+12 Dec | Customer receipt | Credit ₹50,000.00
+"""
+    clean_extracted = _fallback_extract_document("04_Clean_Bank_Statement.pdf", clean_raw)
+    assert clean_extracted.document_type == "bank_statement"
+    clean_report = run_compliance_agent(db, "doc-bs-clean", clean_extracted, raw_text=clean_raw)
+    assert clean_report.passed is True
+    assert clean_report.requires_human_review is False
+    assert clean_report.findings == []
+    assert clean_report.tax_discrepancy == Decimal("0.00")
+
+    faulty_raw = """BANK STATEMENT
+Demo National Bank | Statement DB-TEST-3002
+Opening Balance ₹250,000.00
+Total Credits ₹150,000.00
+Total Debits ₹89,000.00
+Declared Closing Balance ₹325,000.00
+Expected Closing Balance ₹311,000.00
+01 Dec | Opening ₹250,000.00
+05 Dec | Customer receipt | Credit ₹100,000.00
+08 Dec | Vendor payment | Debit ₹59,000.00
+10 Dec | Office rent | Debit ₹30,000.00
+12 Dec | Customer receipt | Credit ₹50,000.00
+"""
+    faulty_extracted = _fallback_extract_document("05_Bank_Statement_Balance_Error.pdf", faulty_raw)
+    assert faulty_extracted.document_type == "bank_statement"
+    # Even if an LLM leaves subtotal=0 on a bank statement, MATH_TOTAL_MISMATCH should not fire;
+    # only BANK_STATEMENT_BALANCE_MISMATCH with 14000.00 discrepancy should be reported.
+    faulty_extracted.subtotal = Decimal("0.00")
+    faulty_report = run_compliance_agent(db, "doc-bs-faulty", faulty_extracted, raw_text=faulty_raw)
+    assert faulty_report.passed is False
+    assert faulty_report.requires_human_review is True
+    assert faulty_report.math_verified is False
+    assert faulty_report.tax_discrepancy == Decimal("14000.00")
+    codes = [f.rule_code for f in faulty_report.findings]
+    assert codes == ["BANK_STATEMENT_BALANCE_MISMATCH"]
+    db.close()
+

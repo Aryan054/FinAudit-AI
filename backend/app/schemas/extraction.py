@@ -52,6 +52,18 @@ class ExtractedDocument(BaseModel):
     tax_breakdown: TaxBreakdown = Field(default_factory=TaxBreakdown)
     subtotal: Decimal = Field(Decimal("0.00"), ge=0)
     total_amount: Decimal = Field(Decimal("0.00"), ge=0)
+    opening_balance: Decimal | None = Field(
+        None, description="Opening balance if document_type is bank_statement"
+    )
+    total_credits: Decimal | None = Field(
+        None, description="Total credits/deposits if document_type is bank_statement"
+    )
+    total_debits: Decimal | None = Field(
+        None, description="Total debits/withdrawals if document_type is bank_statement"
+    )
+    closing_balance: Decimal | None = Field(
+        None, description="Declared closing balance if document_type is bank_statement"
+    )
     notes: str | None = Field(
         None,
         description="Unstructured notes, payment terms, remarks, or audit observations extracted from document",

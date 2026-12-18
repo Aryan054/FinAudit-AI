@@ -29,6 +29,22 @@ def _extract_declared_rate(raw_text: str | None, label: str) -> Decimal | None:
     return Decimal(m.group(1))
 
 
+def _extract_bank_amount(raw_text: str | None, label_pattern: str) -> Decimal | None:
+    if not raw_text:
+        return None
+    m = re.search(
+        rf"{label_pattern}\s*(?:[:\-]|\s)\s*[^\d\n\r\-]*(-?[\d,]+(?:\.\d+)?)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    try:
+        return Decimal(m.group(1).replace(",", ""))
+    except Exception:
+        return None
+
+
 def run_compliance_agent(
     db: Session,
     document_id: str,
@@ -51,192 +67,253 @@ def run_compliance_agent(
     duplicate_detected = False
     price_spike_detected = False
 
-    # 1a. Subtotal + Total Tax == Total Amount
-    expected_total = extracted.subtotal + extracted.tax_breakdown.total_tax
-    total_diff = abs(extracted.total_amount - expected_total)
-    if total_diff > tolerance:
-        math_verified = False
-        findings.append(
-            FindingItem(
-                rule_code="MATH_TOTAL_MISMATCH",
-                severity="high",
-                message=(
-                    f"Subtotal ({extracted.subtotal}) + Tax ({extracted.tax_breakdown.total_tax}) = "
-                    f"{expected_total}, which differs from stated Total ({extracted.total_amount}) by {total_diff}."
-                ),
-                details={
-                    "subtotal": str(extracted.subtotal),
-                    "total_tax": str(extracted.tax_breakdown.total_tax),
-                    "expected_total": str(expected_total),
-                    "stated_total": str(extracted.total_amount),
-                    "discrepancy": str(total_diff),
-                },
-            )
-        )
+    total_diff = Decimal("0.00")
+    tax_component_diff = Decimal("0.00")
+    gst_rate_discrepancy = Decimal("0.00")
+    bank_balance_discrepancy = Decimal("0.00")
 
-    # 1b. CGST + SGST + IGST + Other Tax == Total Tax
-    tax_parts_sum = (
-        extracted.tax_breakdown.cgst
-        + extracted.tax_breakdown.sgst
-        + extracted.tax_breakdown.igst
-        + extracted.tax_breakdown.other_tax
-    )
-    tax_component_diff = abs(extracted.tax_breakdown.total_tax - tax_parts_sum)
-    if tax_parts_sum > Decimal("0.00") and tax_component_diff > tolerance:
-        math_verified = False
-        findings.append(
-            FindingItem(
-                rule_code="TAX_BREAKDOWN_MISMATCH",
-                severity="high",
-                message=(
-                    f"Sum of tax components ({tax_parts_sum}) differs from stated total_tax "
-                    f"({extracted.tax_breakdown.total_tax}) by {tax_component_diff}."
-                ),
-                details={
-                    "cgst": str(extracted.tax_breakdown.cgst),
-                    "sgst": str(extracted.tax_breakdown.sgst),
-                    "igst": str(extracted.tax_breakdown.igst),
-                    "other_tax": str(extracted.tax_breakdown.other_tax),
-                    "stated_total_tax": str(extracted.tax_breakdown.total_tax),
-                    "discrepancy": str(tax_component_diff),
-                },
-            )
-        )
-
-    # 1c. Line items sum == Subtotal & per-line quantity * unit_price == line_total
-    if extracted.line_items:
-        for item in extracted.line_items:
-            if item.quantity > Decimal("0.00") and item.unit_price > Decimal("0.00"):
-                expected_line = (item.quantity * item.unit_price).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
-                line_diff = abs(item.line_total - expected_line)
-                if line_diff > tolerance:
-                    math_verified = False
-                    findings.append(
-                        FindingItem(
-                            rule_code="LINE_ITEM_MATH_MISMATCH",
-                            severity="medium",
-                            message=(
-                                f"Line item '{item.description}': {item.quantity} x {item.unit_price} = "
-                                f"{expected_line}, which differs from stated line total ({item.line_total}) by {line_diff}."
-                            ),
-                            details={
-                                "description": item.description,
-                                "quantity": str(item.quantity),
-                                "unit_price": str(item.unit_price),
-                                "expected_line_total": str(expected_line),
-                                "stated_line_total": str(item.line_total),
-                                "discrepancy": str(line_diff),
-                            },
-                        )
-                    )
-
-        items_sum = sum((item.line_total for item in extracted.line_items), Decimal("0.00"))
-        subtotal_diff = abs(extracted.subtotal - items_sum)
-        if extracted.subtotal > Decimal("0.00") and subtotal_diff > tolerance:
+    if extracted.document_type != "bank_statement":
+        # 1a. Subtotal + Total Tax == Total Amount
+        expected_total = extracted.subtotal + extracted.tax_breakdown.total_tax
+        total_diff = abs(extracted.total_amount - expected_total)
+        if total_diff > tolerance:
             math_verified = False
             findings.append(
                 FindingItem(
-                    rule_code="LINE_ITEMS_SUBTOTAL_MISMATCH",
-                    severity="medium",
+                    rule_code="MATH_TOTAL_MISMATCH",
+                    severity="high",
                     message=(
-                        f"Sum of line items ({items_sum}) differs from stated subtotal "
-                        f"({extracted.subtotal}) by {subtotal_diff}."
+                        f"Subtotal ({extracted.subtotal}) + Tax ({extracted.tax_breakdown.total_tax}) = "
+                        f"{expected_total}, which differs from stated Total ({extracted.total_amount}) by {total_diff}."
                     ),
                     details={
-                        "line_items_sum": str(items_sum),
-                        "stated_subtotal": str(extracted.subtotal),
-                        "discrepancy": str(subtotal_diff),
+                        "subtotal": str(extracted.subtotal),
+                        "total_tax": str(extracted.tax_breakdown.total_tax),
+                        "expected_total": str(expected_total),
+                        "stated_total": str(extracted.total_amount),
+                        "discrepancy": str(total_diff),
                     },
                 )
             )
 
-    # 1d. Stated GST percentage rate verification (e.g. CGST @ 9%, SGST @ 9%, IGST @ 18% vs subtotal)
-    gst_rate_discrepancy = Decimal("0.00")
-    if extracted.subtotal > Decimal("0.00"):
-        rate_checks = [
-            (
-                "CGST",
-                _extract_declared_rate(raw_text, "CGST")
-                or extracted.tax_breakdown.cgst_rate,
-                extracted.tax_breakdown.cgst,
-            ),
-            (
-                "SGST",
-                _extract_declared_rate(raw_text, "SGST")
-                or extracted.tax_breakdown.sgst_rate,
-                extracted.tax_breakdown.sgst,
-            ),
-            (
-                "IGST",
-                _extract_declared_rate(raw_text, "IGST")
-                or extracted.tax_breakdown.igst_rate,
-                extracted.tax_breakdown.igst,
-            ),
-        ]
-        expected_tax_from_rates = Decimal("0.00")
-        any_rate_checked = False
-        for tax_label, rate_pct, stated_tax_val in rate_checks:
-            if rate_pct is not None and rate_pct > Decimal("0.00"):
-                any_rate_checked = True
-                expected_component = (extracted.subtotal * rate_pct / Decimal("100")).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
+        # 1b. CGST + SGST + IGST + Other Tax == Total Tax
+        tax_parts_sum = (
+            extracted.tax_breakdown.cgst
+            + extracted.tax_breakdown.sgst
+            + extracted.tax_breakdown.igst
+            + extracted.tax_breakdown.other_tax
+        )
+        tax_component_diff = abs(extracted.tax_breakdown.total_tax - tax_parts_sum)
+        if tax_parts_sum > Decimal("0.00") and tax_component_diff > tolerance:
+            math_verified = False
+            findings.append(
+                FindingItem(
+                    rule_code="TAX_BREAKDOWN_MISMATCH",
+                    severity="high",
+                    message=(
+                        f"Sum of tax components ({tax_parts_sum}) differs from stated total_tax "
+                        f"({extracted.tax_breakdown.total_tax}) by {tax_component_diff}."
+                    ),
+                    details={
+                        "cgst": str(extracted.tax_breakdown.cgst),
+                        "sgst": str(extracted.tax_breakdown.sgst),
+                        "igst": str(extracted.tax_breakdown.igst),
+                        "other_tax": str(extracted.tax_breakdown.other_tax),
+                        "stated_total_tax": str(extracted.tax_breakdown.total_tax),
+                        "discrepancy": str(tax_component_diff),
+                    },
                 )
-                expected_tax_from_rates += expected_component
-                comp_diff = abs(stated_tax_val - expected_component)
-                if comp_diff > tolerance:
-                    math_verified = False
-                    findings.append(
-                        FindingItem(
-                            rule_code="GST_RATE_CALCULATION_MISMATCH",
-                            severity="high",
-                            message=(
-                                f"{tax_label} @ {rate_pct}% on subtotal ({extracted.subtotal}) should be "
-                                f"{expected_component}, but invoice states {stated_tax_val} (discrepancy: {comp_diff})."
-                            ),
-                            details={
-                                "tax_component": tax_label,
-                                "rate_percent": str(rate_pct),
-                                "subtotal": str(extracted.subtotal),
-                                "expected_amount": str(expected_component),
-                                "stated_amount": str(stated_tax_val),
-                                "discrepancy": str(comp_diff),
-                            },
-                        )
-                    )
-        if any_rate_checked:
-            gst_rate_discrepancy = abs(extracted.tax_breakdown.total_tax - expected_tax_from_rates)
-        else:
-            combined_gst_rate = _extract_declared_rate(raw_text, "GST")
-            if combined_gst_rate is not None and combined_gst_rate > Decimal("0.00"):
-                expected_gst = (extracted.subtotal * combined_gst_rate / Decimal("100")).quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
-                gst_rate_discrepancy = abs(extracted.tax_breakdown.total_tax - expected_gst)
-                if gst_rate_discrepancy > tolerance:
-                    math_verified = False
-                    findings.append(
-                        FindingItem(
-                            rule_code="GST_RATE_CALCULATION_MISMATCH",
-                            severity="high",
-                            message=(
-                                f"GST @ {combined_gst_rate}% on subtotal ({extracted.subtotal}) should be "
-                                f"{expected_gst}, but invoice states {extracted.tax_breakdown.total_tax} "
-                                f"(discrepancy: {gst_rate_discrepancy})."
-                            ),
-                            details={
-                                "tax_component": "GST",
-                                "rate_percent": str(combined_gst_rate),
-                                "subtotal": str(extracted.subtotal),
-                                "expected_amount": str(expected_gst),
-                                "stated_amount": str(extracted.tax_breakdown.total_tax),
-                                "discrepancy": str(gst_rate_discrepancy),
-                            },
-                        )
-                    )
+            )
 
-    tax_discrepancy = max(total_diff, tax_component_diff, gst_rate_discrepancy)
+        # 1c. Invoice-only line item math & subtotal reconciliation
+        # (Skip for bank statements whose rows represent credits/debits rather than invoice line items.)
+        if extracted.document_type == "invoice" and extracted.line_items:
+            for item in extracted.line_items:
+                if item.quantity > Decimal("0.00") and item.unit_price > Decimal("0.00"):
+                    expected_line = (item.quantity * item.unit_price).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    line_diff = abs(item.line_total - expected_line)
+                    if line_diff > tolerance:
+                        math_verified = False
+                        findings.append(
+                            FindingItem(
+                                rule_code="LINE_ITEM_MATH_MISMATCH",
+                                severity="medium",
+                                message=(
+                                    f"Line item '{item.description}': {item.quantity} x {item.unit_price} = "
+                                    f"{expected_line}, which differs from stated line total ({item.line_total}) by {line_diff}."
+                                ),
+                                details={
+                                    "description": item.description,
+                                    "quantity": str(item.quantity),
+                                    "unit_price": str(item.unit_price),
+                                    "expected_line_total": str(expected_line),
+                                    "stated_line_total": str(item.line_total),
+                                    "discrepancy": str(line_diff),
+                                },
+                            )
+                        )
+
+            items_sum = sum((item.line_total for item in extracted.line_items), Decimal("0.00"))
+            subtotal_diff = abs(extracted.subtotal - items_sum)
+            if extracted.subtotal > Decimal("0.00") and subtotal_diff > tolerance:
+                math_verified = False
+                findings.append(
+                    FindingItem(
+                        rule_code="LINE_ITEMS_SUBTOTAL_MISMATCH",
+                        severity="medium",
+                        message=(
+                            f"Sum of line items ({items_sum}) differs from stated subtotal "
+                            f"({extracted.subtotal}) by {subtotal_diff}."
+                        ),
+                        details={
+                            "line_items_sum": str(items_sum),
+                            "stated_subtotal": str(extracted.subtotal),
+                            "discrepancy": str(subtotal_diff),
+                        },
+                    )
+                )
+
+        # 1d. Stated GST percentage rate verification (e.g. CGST @ 9%, SGST @ 9%, IGST @ 18% vs subtotal)
+        if extracted.subtotal > Decimal("0.00"):
+            rate_checks = [
+                (
+                    "CGST",
+                    _extract_declared_rate(raw_text, "CGST")
+                    or extracted.tax_breakdown.cgst_rate,
+                    extracted.tax_breakdown.cgst,
+                ),
+                (
+                    "SGST",
+                    _extract_declared_rate(raw_text, "SGST")
+                    or extracted.tax_breakdown.sgst_rate,
+                    extracted.tax_breakdown.sgst,
+                ),
+                (
+                    "IGST",
+                    _extract_declared_rate(raw_text, "IGST")
+                    or extracted.tax_breakdown.igst_rate,
+                    extracted.tax_breakdown.igst,
+                ),
+            ]
+            expected_tax_from_rates = Decimal("0.00")
+            any_rate_checked = False
+            for tax_label, rate_pct, stated_tax_val in rate_checks:
+                if rate_pct is not None and rate_pct > Decimal("0.00"):
+                    any_rate_checked = True
+                    expected_component = (extracted.subtotal * rate_pct / Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    expected_tax_from_rates += expected_component
+                    comp_diff = abs(stated_tax_val - expected_component)
+                    if comp_diff > tolerance:
+                        math_verified = False
+                        findings.append(
+                            FindingItem(
+                                rule_code="GST_RATE_CALCULATION_MISMATCH",
+                                severity="high",
+                                message=(
+                                    f"{tax_label} @ {rate_pct}% on subtotal ({extracted.subtotal}) should be "
+                                    f"{expected_component}, but invoice states {stated_tax_val} (discrepancy: {comp_diff})."
+                                ),
+                                details={
+                                    "tax_component": tax_label,
+                                    "rate_percent": str(rate_pct),
+                                    "subtotal": str(extracted.subtotal),
+                                    "expected_amount": str(expected_component),
+                                    "stated_amount": str(stated_tax_val),
+                                    "discrepancy": str(comp_diff),
+                                },
+                            )
+                        )
+            if any_rate_checked:
+                gst_rate_discrepancy = abs(extracted.tax_breakdown.total_tax - expected_tax_from_rates)
+            else:
+                combined_gst_rate = _extract_declared_rate(raw_text, "GST")
+                if combined_gst_rate is not None and combined_gst_rate > Decimal("0.00"):
+                    expected_gst = (extracted.subtotal * combined_gst_rate / Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    gst_rate_discrepancy = abs(extracted.tax_breakdown.total_tax - expected_gst)
+                    if gst_rate_discrepancy > tolerance:
+                        math_verified = False
+                        findings.append(
+                            FindingItem(
+                                rule_code="GST_RATE_CALCULATION_MISMATCH",
+                                severity="high",
+                                message=(
+                                    f"GST @ {combined_gst_rate}% on subtotal ({extracted.subtotal}) should be "
+                                    f"{expected_gst}, but invoice states {extracted.tax_breakdown.total_tax} "
+                                    f"(discrepancy: {gst_rate_discrepancy})."
+                                ),
+                                details={
+                                    "tax_component": "GST",
+                                    "rate_percent": str(combined_gst_rate),
+                                    "subtotal": str(extracted.subtotal),
+                                    "expected_amount": str(expected_gst),
+                                    "stated_amount": str(extracted.tax_breakdown.total_tax),
+                                    "discrepancy": str(gst_rate_discrepancy),
+                                },
+                            )
+                        )
+
+    # 1e. Bank statement balance reconciliation: opening_balance + total_credits - total_debits == closing_balance
+    if extracted.document_type == "bank_statement":
+        opening_bal = (
+            extracted.opening_balance
+            if extracted.opening_balance is not None
+            else _extract_bank_amount(raw_text, r"Opening\s*Balance")
+        )
+        credits_val = (
+            extracted.total_credits
+            if extracted.total_credits is not None
+            else _extract_bank_amount(raw_text, r"Total\s*Credits")
+        )
+        debits_val = (
+            extracted.total_debits
+            if extracted.total_debits is not None
+            else _extract_bank_amount(raw_text, r"Total\s*Debits")
+        )
+        closing_bal = (
+            extracted.closing_balance
+            if extracted.closing_balance is not None
+            else (
+                _extract_bank_amount(raw_text, r"Declared\s*Closing\s*Balance")
+                or _extract_bank_amount(raw_text, r"(?<!Expected\s)Closing\s*Balance")
+            )
+        )
+        if (
+            opening_bal is not None
+            and credits_val is not None
+            and debits_val is not None
+            and closing_bal is not None
+        ):
+            expected_closing = opening_bal + credits_val - debits_val
+            bank_balance_discrepancy = abs(closing_bal - expected_closing)
+            if bank_balance_discrepancy > tolerance:
+                math_verified = False
+                findings.append(
+                    FindingItem(
+                        rule_code="BANK_STATEMENT_BALANCE_MISMATCH",
+                        severity="high",
+                        message=(
+                            f"Opening ({opening_bal}) + Credits ({credits_val}) - Debits ({debits_val}) = "
+                            f"{expected_closing}, which differs from declared Closing Balance ({closing_bal}) "
+                            f"by {bank_balance_discrepancy}."
+                        ),
+                        details={
+                            "opening_balance": str(opening_bal),
+                            "total_credits": str(credits_val),
+                            "total_debits": str(debits_val),
+                            "expected_closing_balance": str(expected_closing),
+                            "declared_closing_balance": str(closing_bal),
+                            "discrepancy": str(bank_balance_discrepancy),
+                        },
+                    )
+                )
+
+    tax_discrepancy = max(total_diff, tax_component_diff, gst_rate_discrepancy, bank_balance_discrepancy)
 
     # 2. Duplicate invoice number & file hash detection in PostgreSQL (scoped by company_id)
     current_doc = db.get(Document, document_id)
@@ -319,7 +396,7 @@ def run_compliance_agent(
     if company_id:
         vendor_stmt = vendor_stmt.where(Vendor.company_id == company_id)
     existing_vendor = db.scalar(vendor_stmt)
-    if existing_vendor:
+    if existing_vendor and extracted.document_type == "invoice":
         hist_avg_total = db.scalar(
             select(func.avg(Document.total_amount)).where(
                 Document.vendor_id == existing_vendor.id,

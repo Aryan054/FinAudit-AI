@@ -21,9 +21,10 @@ EXTRACTION_SYSTEM_PROMPT = """You are an expert financial document extraction ag
 Extract structured financial fields from the provided invoice, bank statement, or tax PDF into the strict JSON schema.
 Rules:
 1. Preserve exact numbers as printed on the document—do NOT silently fix math errors (the compliance agent checks math discrepancies).
-2. Extract the VENDOR/SUPPLIER/ISSUER GSTIN into `vendor.gstin` (never copy the buyer / "Bill To" / "Billed To" GSTIN into `vendor.gstin`; leave `vendor.gstin` null if absent), plus invoice number, issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor details, line items, and CGST/SGST/IGST/other tax breakdowns (including declared tax percentage rates like CGST @ 9% -> cgst_rate=9, SGST @ 9% -> sgst_rate=9, IGST @ 18% -> igst_rate=18).
-3. Capture any unstructured remarks, payment terms, dispute notes, or audit annotations in `notes`.
-4. Set `confidence_score` between 0.0 and 1.0 honestly: lower it (< 0.80) if text is blurry, ambiguous, missing totals, or poorly scanned.
+2. Extract the VENDOR/SUPPLIER/ISSUER GSTIN into `vendor.gstin` (never copy the buyer / "Bill To" / "Billed To" GSTIN into `vendor.gstin`; leave `vendor.gstin` null if absent), plus invoice number (or statement number for bank statements), issue date (YYYY-MM-DD), due date (YYYY-MM-DD), currency (e.g. INR, USD), vendor/bank details, line items, and CGST/SGST/IGST/other tax breakdowns (including declared tax percentage rates like CGST @ 9% -> cgst_rate=9, SGST @ 9% -> sgst_rate=9, IGST @ 18% -> igst_rate=18).
+3. If `document_type` is `"bank_statement"`, also extract `opening_balance`, `total_credits`, `total_debits`, and the declared `closing_balance` (do NOT replace a stated/declared closing balance with an expected balance), and set both `subtotal` and `total_amount` to the declared `closing_balance`.
+4. Capture any unstructured remarks, payment terms, dispute notes, or audit annotations in `notes`.
+5. Set `confidence_score` between 0.0 and 1.0 honestly: lower it (< 0.80) if text is blurry, ambiguous, missing totals, or poorly scanned.
 """
 
 
@@ -74,7 +75,12 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
     lower = text.lower()
 
     doc_type = "invoice"
-    if "bank statement" in lower or "account statement" in lower or "opening balance" in lower:
+    if (
+        "bank statement" in lower
+        or "account statement" in lower
+        or "opening balance" in lower
+        or ("total credits" in lower and "total debits" in lower)
+    ):
         doc_type = "bank_statement"
     elif "tax return" in lower or "gstr" in lower or "tds certificate" in lower or "form 26as" in lower:
         doc_type = "tax_pdf"
@@ -94,10 +100,16 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
                 ln.strip()
                 for ln in text.splitlines()
                 if ln.strip()
-                and not re.match(r"^(?:tax\s+invoice|invoice|gstin|bill\s+to|date)\b", ln.strip(), re.IGNORECASE)
+                and not re.match(
+                    r"^(?:tax\s+invoice|invoice|bank\s+statement|account\s+statement|gstin|bill\s+to|date)\b",
+                    ln.strip(),
+                    re.IGNORECASE,
+                )
             ),
             "",
         )
+        if doc_type == "bank_statement" and "|" in first_line:
+            first_line = first_line.split("|", 1)[0].strip()
         vendor_name = first_line or f"Unknown Vendor ({filename})"
 
     # Only search for vendor GSTIN before any buyer ("Bill To" / "Billed To" / "Ship To") section
@@ -109,6 +121,8 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
         text,
         re.IGNORECASE,
     )
+    if not inv_match and doc_type == "bank_statement":
+        inv_match = re.search(r"\bStatement\s+([A-Z0-9][A-Z0-9\-_/]+)", text, re.IGNORECASE)
     inv_date_match = re.search(r"(?:Invoice\s*Date|Date|Statement\s*Date)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
     due_date_match = re.search(r"(?:Due\s*Date|Payment\s*Due)\s*[:\-]\s*([^\n\r]+)", text, re.IGNORECASE)
 
@@ -164,6 +178,26 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
 
     subtotal = _parse_decimal(subtotal_match.group(1) if subtotal_match else None)
     total_amount = _parse_decimal(total_match.group(1) if total_match else None)
+
+    opening_balance: Decimal | None = None
+    total_credits: Decimal | None = None
+    total_debits: Decimal | None = None
+    closing_balance: Decimal | None = None
+    if doc_type == "bank_statement":
+        ob_m = re.search(r"Opening\s*Balance\s*(?:[:\-]|\s)\s*([^\n\r]+)", text, re.IGNORECASE)
+        tc_m = re.search(r"Total\s*Credits\s*(?:[:\-]|\s)\s*([^\n\r]+)", text, re.IGNORECASE)
+        td_m = re.search(r"Total\s*Debits\s*(?:[:\-]|\s)\s*([^\n\r]+)", text, re.IGNORECASE)
+        cb_m = re.search(r"Declared\s*Closing\s*Balance\s*(?:[:\-]|\s)\s*([^\n\r]+)", text, re.IGNORECASE) or re.search(
+            r"(?<!Expected\s)Closing\s*Balance\s*(?:[:\-]|\s)\s*([^\n\r]+)", text, re.IGNORECASE
+        )
+        opening_balance = _parse_decimal(ob_m.group(1)) if ob_m else None
+        total_credits = _parse_decimal(tc_m.group(1)) if tc_m else None
+        total_debits = _parse_decimal(td_m.group(1)) if td_m else None
+        closing_balance = _parse_decimal(cb_m.group(1)) if cb_m else None
+        if closing_balance is not None and total_amount == Decimal("0.00"):
+            total_amount = closing_balance
+        if closing_balance is not None and subtotal == Decimal("0.00"):
+            subtotal = closing_balance
 
     # Extract line items formatted like:
     # - "Item: Name | Qty: 2 | Unit: 5000 | TaxRate: 18 | Total: 10000"
@@ -268,6 +302,10 @@ def _fallback_extract_document(filename: str, raw_text: str) -> ExtractedDocumen
         ),
         subtotal=subtotal,
         total_amount=total_amount,
+        opening_balance=opening_balance,
+        total_credits=total_credits,
+        total_debits=total_debits,
+        closing_balance=closing_balance,
         notes=notes,
         confidence_score=conf,
     )
