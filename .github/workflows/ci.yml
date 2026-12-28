@@ -1,5 +1,5 @@
 
-name: Python CI and Docker Pipeline
+name: FinAudit AI CI and Docker Pipeline
 
 on:
   push:
@@ -21,14 +21,23 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
+        working-directory: backend
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
+          pip install -e ".[dev]"
 
       - name: Run tests
+        working-directory: backend
+        run: pytest
+
+      - name: Verify Docker Hub Secrets
+        if: github.event_name == 'push'
+        env:
+          DH_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          cd backend
-          pytest
+          test -n "$DH_USERNAME" && echo "Username exists" || echo "Username MISSING"
+          test -n "$DH_TOKEN" && echo "Token exists" || echo "Token MISSING"
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -40,11 +49,22 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and Push Docker Image
+      - name: Build and Push API Image
         if: github.event_name == 'push'
         uses: docker/build-push-action@v6
         with:
           context: ./backend
           file: ./backend/Dockerfile
+          target: api
           push: true
           tags: aryan054/finaudit-ai:latest
+
+      - name: Build and Push Celery Image
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          target: celery
+          push: true
+          tags: aryan054/finaudit-ai:celery-latest
