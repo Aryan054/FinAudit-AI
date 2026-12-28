@@ -41,7 +41,52 @@ export interface FindingOut {
   severity: string;
   message: string;
   details?: Record<string, unknown> | null;
+  financial_impact?: string | number;
+  action_required?: string | null;
   resolved: boolean;
+}
+
+export interface RiskSeveritySummary {
+  severity: string;
+  count: number;
+  unresolved_count: number;
+  financial_impact: string | number;
+  action_required: string;
+}
+
+export interface AuditFindingItem {
+  id: string;
+  document_id: string;
+  filename: string;
+  document_type: string;
+  document_status: string;
+  invoice_number?: string | null;
+  invoice_date?: string | null;
+  due_date?: string | null;
+  document_amount: string | number;
+  vendor_id?: string | null;
+  vendor_name?: string | null;
+  vendor_gstin?: string | null;
+  rule_code: string;
+  severity: string;
+  message: string;
+  details?: Record<string, unknown> | null;
+  financial_impact: string | number;
+  action_required: string;
+  resolved: boolean;
+  created_at?: string | null;
+}
+
+export interface TopRiskAction {
+  finding_id: string;
+  document_id: string;
+  invoice_number: string;
+  vendor_name: string;
+  rule_code: string;
+  severity: string;
+  financial_impact: number;
+  action_required: string;
+  document_status: string;
 }
 
 export interface DocumentOut {
@@ -151,6 +196,11 @@ export interface DashboardOverview {
   total_audited_value: string | number;
   total_tax_discrepancy: string | number;
   avg_confidence: number;
+  total_findings_count?: number;
+  unresolved_findings_count?: number;
+  total_exposure_value?: string | number;
+  findings_by_severity?: RiskSeveritySummary[];
+  top_risk_actions?: TopRiskAction[];
   vendor_breakdown: {
     vendor: string;
     documents: number;
@@ -177,6 +227,9 @@ export interface VendorAnalyticsItem {
   overdue_value: string | number;
   total_tax_discrepancy: string | number;
   audit_findings_count: number;
+  risk_exposure_value?: string | number;
+  highest_severity?: string | null;
+  recommended_action?: string | null;
   recent_invoices: {
     document_id: string;
     invoice_number?: string | null;
@@ -211,12 +264,33 @@ export interface ObservabilitySummary {
   }[];
 }
 
+export interface WorkspaceSettings {
+  company_id: string;
+  company_name: string;
+  user_email: string;
+  user_name: string;
+  user_role: string;
+  environment: string;
+  gemini_model: string;
+  gemini_configured: boolean;
+  confidence_threshold: number;
+  math_tolerance: number;
+  price_spike_multiplier: number;
+  rate_limit_requests: number;
+  rate_limit_window_seconds: number;
+  langfuse_enabled: boolean;
+  langfuse_configured: boolean;
+  langfuse_host: string;
+  users_count: number;
+}
+
 export type ActiveTab =
   | "overview"
-  | "upload"
-  | "hitl"
   | "documents"
+  | "findings"
+  | "review"
   | "vendors"
-  | "qa"
-  | "observability";
+  | "ai"
+  | "reports"
+  | "settings";
 

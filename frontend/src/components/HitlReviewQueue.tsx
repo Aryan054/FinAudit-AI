@@ -6,19 +6,26 @@ import type { DocumentOut } from "../types";
 interface Props {
   documents: DocumentOut[];
   reviewerEmail: string;
+  initialInspectId?: string | null;
   onReviewed: () => void;
 }
 
-export function HitlReviewQueue({ documents, reviewerEmail, onReviewed }: Props) {
+export function HitlReviewQueue({ documents, reviewerEmail, initialInspectId, onReviewed }: Props) {
   const flagged = documents.filter((d) => d.status === "needs_review");
   const [notesById, setNotesById] = useState<Record<string, string>>({});
   const [totalById, setTotalById] = useState<Record<string, string>>({});
   const [taxById, setTaxById] = useState<Record<string, string>>({});
   const [invById, setInvById] = useState<Record<string, string>>({});
-  const [inspectDocId, setInspectDocId] = useState<string | null>(null);
+  const [inspectDocId, setInspectDocId] = useState<string | null>(initialInspectId ?? null);
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialInspectId) {
+      setInspectDocId(initialInspectId);
+    }
+  }, [initialInspectId]);
 
   const activeInspectId = inspectDocId || (flagged.length === 1 ? flagged[0].id : null);
 

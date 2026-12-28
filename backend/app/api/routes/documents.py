@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Query, UploadFile, status
@@ -23,11 +24,13 @@ from app.schemas.api import (
     LineItemOut,
     VendorOut,
 )
+from app.services.audit_insights import compute_finding_financial_impact, get_action_required
 from app.services.redis_service import RedisService
-from app.services.storage import extract_text_from_bytes, save_uploaded_file
+from app.services.storage import extract_text_from_bytes, sanitize_filename, save_uploaded_file
 from app.workers.celery_app import celery_app
 from app.workers.tasks import process_document_task
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["Documents & HITL Audit"])
 
 ALLOWED_EXTENSIONS = {".pdf", ".txt", ".csv", ".json", ".png", ".jpg", ".jpeg", ".webp"}
@@ -102,6 +105,10 @@ def _to_document_out(doc: Document) -> DocumentOut:
                 severity=af.severity,
                 message=af.message,
                 details=af.details,
+                financial_impact=compute_finding_financial_impact(
+                    af.rule_code, af.details, doc.total_amount
+                ),
+                action_required=get_action_required(af.rule_code, af.resolved),
                 resolved=af.resolved,
                 created_at=af.created_at,
             )
@@ -131,24 +138,29 @@ async def batch_upload_documents(
     if not files:
         raise HTTPException(status_code=400, detail="At least one file must be uploaded.")
 
-    scoped_idem_key = f"{current_user.company_id}:{idempotency_key}" if idempotency_key else None
+    clean_idem_key = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
+    scoped_idem_key = f"{current_user.company_id}:{clean_idem_key}" if clean_idem_key else None
 
     if scoped_idem_key:
         cached = redis_svc.get_idempotency_record(scoped_idem_key)
         if cached:
-            if cached.get("state") == "completed":
-                payload = dict(cached["response"])
-                payload["idempotent_replay"] = True
-                return BatchUploadResponse(**payload)
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A batch upload with this Idempotency-Key is currently in progress.",
-            )
+            if cached.get("state") == "completed" and isinstance(cached.get("response"), dict):
+                try:
+                    payload = dict(cached["response"])
+                    payload["idempotent_replay"] = True
+                    return BatchUploadResponse(**payload)
+                except Exception:
+                    pass
+            elif cached.get("state") == "in_progress":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A batch upload with this Idempotency-Key is currently in progress.",
+                )
 
         existing_batch = db.scalar(
             select(BatchJob).where(
                 BatchJob.company_id == current_user.company_id,
-                BatchJob.idempotency_key == idempotency_key,
+                BatchJob.idempotency_key == clean_idem_key,
             )
         )
         if existing_batch:
@@ -160,7 +172,7 @@ async def batch_upload_documents(
             ).all()
             return BatchUploadResponse(
                 batch_id=existing_batch.id,
-                idempotency_key=idempotency_key,
+                idempotency_key=clean_idem_key,
                 idempotent_replay=True,
                 status=existing_batch.status,
                 total_files=existing_batch.total_files,
@@ -186,7 +198,7 @@ async def batch_upload_documents(
         batch = BatchJob(
             company_id=current_user.company_id,
             created_by_user_id=current_user.id,
-            idempotency_key=idempotency_key,
+            idempotency_key=clean_idem_key,
             total_files=len(files),
             status="queued",
         )
@@ -196,7 +208,7 @@ async def batch_upload_documents(
         created_docs: list[Document] = []
         for upload in files:
             content = await upload.read()
-            filename = upload.filename or "document.pdf"
+            filename = sanitize_filename(upload.filename or "document.pdf")
             ext = Path(filename).suffix.lower()
             if ext and ext not in ALLOWED_EXTENSIONS:
                 raise HTTPException(
@@ -210,7 +222,7 @@ async def batch_upload_documents(
                     status_code=413,
                     detail=f"Uploaded file '{filename}' exceeds 25 MB limit.",
                 )
-            content_type = upload.content_type or "application/pdf"
+            content_type = (upload.content_type or "application/pdf").replace("\x00", "")[:128]
             file_path, sha256 = save_uploaded_file(filename, content)
             raw_text = extract_text_from_bytes(filename, content_type, content)
 
@@ -241,11 +253,21 @@ async def batch_upload_documents(
 
         doc_refs: list[BatchUploadDocumentRef] = []
         for doc in created_docs:
+            dispatched = False
             if use_celery:
-                async_res = process_document_task.delay(doc.id, current_user.company_id)
-                doc.celery_task_id = str(async_res.id) if async_res else None
-                db.commit()
-            else:
+                try:
+                    async_res = process_document_task.delay(doc.id, current_user.company_id)
+                    doc.celery_task_id = str(async_res.id) if async_res else None
+                    db.commit()
+                    dispatched = True
+                except Exception as exc:
+                    logger.warning(
+                        "Celery dispatch failed for document %s (%s); falling back to FastAPI BackgroundTasks.",
+                        doc.id,
+                        exc,
+                    )
+                    db.rollback()
+            if not dispatched:
                 doc.celery_task_id = "background-fallback"
                 db.commit()
                 background_tasks.add_task(process_document_task, doc.id, current_user.company_id)
@@ -262,7 +284,7 @@ async def batch_upload_documents(
         db.refresh(batch)
         response_payload = BatchUploadResponse(
             batch_id=batch.id,
-            idempotency_key=idempotency_key,
+            idempotency_key=clean_idem_key,
             idempotent_replay=False,
             status=batch.status,
             total_files=batch.total_files,
@@ -274,10 +296,20 @@ async def batch_upload_documents(
             )
 
         return response_payload
-    except Exception:
+    except HTTPException:
+        db.rollback()
         if scoped_idem_key:
             redis_svc.release_idempotency_lock(scoped_idem_key)
         raise
+    except Exception as exc:
+        logger.exception("Unexpected error during batch document upload: %s", exc)
+        db.rollback()
+        if scoped_idem_key:
+            redis_svc.release_idempotency_lock(scoped_idem_key)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Document upload failed: {type(exc).__name__}: {exc}",
+        ) from exc
 
 
 @router.get("/batches/{batch_id}", response_model=BatchStatusResponse)

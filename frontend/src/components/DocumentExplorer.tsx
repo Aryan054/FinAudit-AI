@@ -1,19 +1,75 @@
 import { useState } from "react";
+import { UploadCloud } from "lucide-react";
 import type { DocumentOut } from "../types";
+import { UploadBatchPanel } from "./UploadBatchPanel";
 
-export function DocumentExplorer({ documents }: { documents: DocumentOut[] }) {
+interface Props {
+  documents: DocumentOut[];
+  onUploaded: () => void;
+}
+
+export function DocumentExplorer({ documents, onUploaded }: Props) {
   const [selected, setSelected] = useState<DocumentOut | null>(null);
   const [detailView, setDetailView] = useState<"json" | "raw">("json");
+  const [showUploader, setShowUploader] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [typeFilter, setTypeFilter] = useState<string>("all");
+
+  const filteredDocuments = documents.filter((doc) => {
+    if (statusFilter !== "all" && doc.status !== statusFilter) return false;
+    if (typeFilter !== "all" && doc.document_type !== typeFilter) return false;
+    return true;
+  });
 
   return (
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Financial Ledger & Extracted Documents</h1>
+          <h1 className="page-title">Documents — Bills, Invoices & Statements</h1>
           <p className="page-subtitle">
-            Strict Pydantic JSON extractions, GST breakdowns, confidence scores, raw text, and audit trails stored in PostgreSQL.
+            Upload new batches and inspect extracted GST breakdowns, confidence scores, raw PDF text, and audit trails.
           </p>
         </div>
+        <button
+          className={`btn ${showUploader ? "" : "btn-primary"}`}
+          onClick={() => setShowUploader((prev) => !prev)}
+        >
+          <UploadCloud size={15} />
+          {showUploader ? "Hide Upload Panel" : "Upload Documents"}
+        </button>
+      </div>
+
+      {showUploader && (
+        <div style={{ marginBottom: 20 }}>
+          <UploadBatchPanel onUploaded={onUploaded} />
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        <select
+          className="input"
+          style={{ width: 180 }}
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+        >
+          <option value="all">All Statuses ({documents.length})</option>
+          <option value="needs_review">Needs Review</option>
+          <option value="approved">Approved</option>
+          <option value="rejected">Rejected</option>
+          <option value="queued">Queued</option>
+          <option value="processing">Processing</option>
+        </select>
+        <select
+          className="input"
+          style={{ width: 180 }}
+          value={typeFilter}
+          onChange={(e) => setTypeFilter(e.target.value)}
+        >
+          <option value="all">All Document Types</option>
+          <option value="invoice">Invoices</option>
+          <option value="bank_statement">Bank Statements</option>
+          <option value="tax_document">Tax Documents</option>
+        </select>
       </div>
 
       <div className="card table-wrap">
@@ -34,7 +90,7 @@ export function DocumentExplorer({ documents }: { documents: DocumentOut[] }) {
             </tr>
           </thead>
           <tbody>
-            {documents.map((doc) => {
+            {filteredDocuments.map((doc) => {
               const disc = Number(doc.tax_discrepancy || 0);
               const isDuplicate =
                 doc.status !== "rejected" &&
@@ -79,10 +135,12 @@ export function DocumentExplorer({ documents }: { documents: DocumentOut[] }) {
                 </tr>
               );
             })}
-            {documents.length === 0 && (
+            {filteredDocuments.length === 0 && (
               <tr>
                 <td colSpan={11} style={{ textAlign: "center", color: "var(--text-secondary)", padding: 30 }}>
-                  No documents ingested yet. Upload files or seed the sample B2B batch from Overview.
+                  {documents.length === 0
+                    ? "No documents ingested yet. Click Upload Documents above or seed a sample batch from Overview."
+                    : "No documents match the selected filters."}
                 </td>
               </tr>
             )}

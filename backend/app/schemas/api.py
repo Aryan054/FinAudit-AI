@@ -39,6 +39,8 @@ class FindingOut(BaseModel):
     severity: str
     message: str
     details: dict[str, Any] | None = None
+    financial_impact: Decimal = Decimal("0.00")
+    action_required: str | None = None
     resolved: bool
     created_at: datetime | None = None
 
@@ -157,6 +159,37 @@ class QAResponse(BaseModel):
     token_usage: int = 0
 
 
+class RiskSeveritySummary(BaseModel):
+    severity: str
+    count: int
+    unresolved_count: int
+    financial_impact: Decimal = Decimal("0.00")
+    action_required: str
+
+
+class AuditFindingDetailOut(BaseModel):
+    id: str
+    document_id: str
+    filename: str
+    document_type: str
+    document_status: str
+    invoice_number: str | None = None
+    invoice_date: date | None = None
+    due_date: date | None = None
+    document_amount: Decimal = Decimal("0.00")
+    vendor_id: str | None = None
+    vendor_name: str | None = None
+    vendor_gstin: str | None = None
+    rule_code: str
+    severity: str
+    message: str
+    details: dict[str, Any] | None = None
+    financial_impact: Decimal = Decimal("0.00")
+    action_required: str
+    resolved: bool
+    created_at: datetime | None = None
+
+
 class DashboardOverviewResponse(BaseModel):
     total_documents: int
     pending_review: int
@@ -167,6 +200,11 @@ class DashboardOverviewResponse(BaseModel):
     total_audited_value: Decimal
     total_tax_discrepancy: Decimal
     avg_confidence: float
+    total_findings_count: int = 0
+    unresolved_findings_count: int = 0
+    total_exposure_value: Decimal = Decimal("0.00")
+    findings_by_severity: list[RiskSeveritySummary] = Field(default_factory=list)
+    top_risk_actions: list[dict[str, Any]] = Field(default_factory=list)
     vendor_breakdown: list[dict[str, Any]] = Field(default_factory=list)
     monthly_spending: list[dict[str, Any]] = Field(default_factory=list)
     status_breakdown: list[dict[str, Any]] = Field(default_factory=list)
@@ -183,6 +221,9 @@ class VendorAnalyticsItem(BaseModel):
     overdue_value: Decimal
     total_tax_discrepancy: Decimal
     audit_findings_count: int
+    risk_exposure_value: Decimal = Decimal("0.00")
+    highest_severity: str | None = None
+    recommended_action: str | None = None
     recent_invoices: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -195,4 +236,24 @@ class ObservabilitySummaryResponse(BaseModel):
     avg_latency_ms: float
     failed_steps: int = 0
     recent_metrics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WorkspaceSettingsResponse(BaseModel):
+    company_id: str
+    company_name: str
+    user_email: str
+    user_name: str
+    user_role: str
+    environment: str
+    gemini_model: str
+    gemini_configured: bool
+    confidence_threshold: float
+    math_tolerance: float
+    price_spike_multiplier: float
+    rate_limit_requests: int
+    rate_limit_window_seconds: int
+    langfuse_enabled: bool
+    langfuse_configured: bool
+    langfuse_host: str
+    users_count: int = 1
 

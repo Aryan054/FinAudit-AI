@@ -1,4 +1,5 @@
 import type {
+  AuditFindingItem,
   AuthUser,
   BatchStatusResponse,
   BatchUploadResponse,
@@ -8,6 +9,7 @@ import type {
   QAResponse,
   TokenResponse,
   VendorAnalyticsItem,
+  WorkspaceSettings,
 } from "../types";
 
 function resolveApiBase(): string {
@@ -182,6 +184,16 @@ export const api = {
   // Analytics & Documents
   getOverview: () => authFetch(`${BASE}/analytics/overview`).then(handleJson<DashboardOverview>),
   getVendors: () => authFetch(`${BASE}/analytics/vendors`).then(handleJson<VendorAnalyticsItem[]>),
+  getFindings: (params?: { severity?: string; resolved?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.severity) q.set("severity", params.severity);
+    if (params?.resolved !== undefined) q.set("resolved", String(params.resolved));
+    const qs = q.toString();
+    return authFetch(`${BASE}/analytics/findings${qs ? `?${qs}` : ""}`).then(
+      handleJson<AuditFindingItem[]>
+    );
+  },
+  getSettings: () => authFetch(`${BASE}/analytics/settings`).then(handleJson<WorkspaceSettings>),
   getObservability: () =>
     authFetch(`${BASE}/analytics/observability`).then(handleJson<ObservabilitySummary>),
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
@@ -10,12 +11,21 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user
 from app.config import get_settings
-from app.db.models import Document, ObservabilityMetric, User, Vendor
+from app.db.models import AuditFinding, Company, Document, ObservabilityMetric, User, Vendor
 from app.db.session import get_db
 from app.schemas.api import (
+    AuditFindingDetailOut,
     DashboardOverviewResponse,
     ObservabilitySummaryResponse,
+    RiskSeveritySummary,
     VendorAnalyticsItem,
+    WorkspaceSettingsResponse,
+)
+from app.services.audit_insights import (
+    SEVERITY_ACTION_SUMMARY,
+    SEVERITY_ORDER,
+    compute_finding_financial_impact,
+    get_action_required,
 )
 from app.services.observability import is_langfuse_configured
 
@@ -140,6 +150,66 @@ def get_dashboard_overview(
         for m, vals in sorted(monthly_map.items())
     ]
 
+    all_company_docs = db.scalars(
+        select(Document)
+        .options(joinedload(Document.vendor), joinedload(Document.audit_findings))
+        .where(Document.company_id == cid)
+    ).unique().all()
+
+    severity_buckets: dict[str, dict[str, Any]] = {
+        sev: {
+            "severity": sev,
+            "count": 0,
+            "unresolved_count": 0,
+            "financial_impact": Decimal("0.00"),
+            "action_required": SEVERITY_ACTION_SUMMARY[sev],
+        }
+        for sev in ("critical", "high", "medium", "low")
+    }
+    doc_exposure_map: dict[str, Decimal] = {}
+    action_candidates: list[dict[str, Any]] = []
+    total_findings_count = 0
+    unresolved_findings_count = 0
+
+    for d in all_company_docs:
+        for af in d.audit_findings or []:
+            total_findings_count += 1
+            sev = af.severity if af.severity in severity_buckets else "medium"
+            impact = compute_finding_financial_impact(af.rule_code, af.details, d.total_amount)
+            bucket = severity_buckets[sev]
+            bucket["count"] += 1
+            if not af.resolved:
+                unresolved_findings_count += 1
+                bucket["unresolved_count"] += 1
+                bucket["financial_impact"] += impact
+                prev_doc_exp = doc_exposure_map.get(d.id, Decimal("0.00"))
+                doc_exp = max(abs(d.total_amount or Decimal("0.00")), impact)
+                if doc_exp > prev_doc_exp:
+                    doc_exposure_map[d.id] = doc_exp
+                action_candidates.append(
+                    {
+                        "finding_id": af.id,
+                        "document_id": d.id,
+                        "invoice_number": d.invoice_number or d.filename,
+                        "vendor_name": d.vendor.name if d.vendor else "Unidentified Vendor",
+                        "rule_code": af.rule_code,
+                        "severity": sev,
+                        "financial_impact": float(impact),
+                        "action_required": get_action_required(af.rule_code, af.resolved),
+                        "document_status": d.status,
+                    }
+                )
+
+    total_exposure_value = sum(doc_exposure_map.values(), Decimal("0.00"))
+    findings_by_severity = [
+        RiskSeveritySummary(**bucket)
+        for bucket in severity_buckets.values()
+        if bucket["count"] > 0
+    ]
+    action_candidates.sort(
+        key=lambda item: (SEVERITY_ORDER.get(item["severity"], 9), -item["financial_impact"])
+    )
+
     return DashboardOverviewResponse(
         total_documents=total_docs,
         pending_review=pending_review,
@@ -150,6 +220,11 @@ def get_dashboard_overview(
         total_audited_value=Decimal(str(total_val)),
         total_tax_discrepancy=Decimal(str(total_disc)),
         avg_confidence=round(float(avg_conf), 3),
+        total_findings_count=total_findings_count,
+        unresolved_findings_count=unresolved_findings_count,
+        total_exposure_value=total_exposure_value,
+        findings_by_severity=findings_by_severity,
+        top_risk_actions=action_candidates[:5],
         vendor_breakdown=vendor_breakdown,
         monthly_spending=monthly_spending,
         status_breakdown=[{"status": r.status, "count": r.count} for r in status_rows],
@@ -189,6 +264,29 @@ def get_vendor_analytics(
         overdue_val = sum((d.total_amount or Decimal("0.00") for d in overdue_docs), Decimal("0.00"))
         tax_disc = sum((d.tax_discrepancy or Decimal("0.00") for d in company_docs), Decimal("0.00"))
         findings_count = sum(len(d.audit_findings) for d in company_docs)
+        unresolved_findings = [
+            (d, af)
+            for d in company_docs
+            for af in (d.audit_findings or [])
+            if not af.resolved
+        ]
+        vendor_doc_exposure: dict[str, Decimal] = {}
+        highest_sev: str | None = None
+        top_action: str | None = None
+        best_rank = 99
+        best_impact = Decimal("-1.00")
+        for d, af in unresolved_findings:
+            impact = compute_finding_financial_impact(af.rule_code, af.details, d.total_amount)
+            doc_exp = max(abs(d.total_amount or Decimal("0.00")), impact)
+            if doc_exp > vendor_doc_exposure.get(d.id, Decimal("0.00")):
+                vendor_doc_exposure[d.id] = doc_exp
+            rank = SEVERITY_ORDER.get(af.severity, 9)
+            if rank < best_rank or (rank == best_rank and impact > best_impact):
+                best_rank = rank
+                best_impact = impact
+                highest_sev = af.severity
+                top_action = get_action_required(af.rule_code, af.resolved)
+        risk_exposure_value = sum(vendor_doc_exposure.values(), Decimal("0.00"))
 
         recent = sorted(
             company_docs,
@@ -208,6 +306,9 @@ def get_vendor_analytics(
                 overdue_value=overdue_val,
                 total_tax_discrepancy=tax_disc,
                 audit_findings_count=findings_count,
+                risk_exposure_value=risk_exposure_value,
+                highest_severity=highest_sev,
+                recommended_action=top_action,
                 recent_invoices=[
                     {
                         "document_id": d.id,
@@ -299,4 +400,101 @@ def get_observability_summary(
             }
             for m in recent
         ],
+    )
+
+
+@router.get("/findings", response_model=list[AuditFindingDetailOut])
+def list_audit_findings(
+    severity: str | None = None,
+    resolved: bool | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """All audit findings with financial exposure, severity, and concrete action required."""
+    stmt = (
+        select(AuditFinding)
+        .join(Document, AuditFinding.document_id == Document.id)
+        .options(joinedload(AuditFinding.document).joinedload(Document.vendor))
+        .where(Document.company_id == current_user.company_id)
+    )
+    if severity:
+        stmt = stmt.where(AuditFinding.severity == severity)
+    if resolved is not None:
+        stmt = stmt.where(AuditFinding.resolved == resolved)
+
+    findings = db.scalars(stmt).unique().all()
+
+    rows: list[AuditFindingDetailOut] = []
+    for af in findings:
+        doc = af.document
+        if not doc:
+            continue
+        impact = compute_finding_financial_impact(af.rule_code, af.details, doc.total_amount)
+        rows.append(
+            AuditFindingDetailOut(
+                id=af.id,
+                document_id=doc.id,
+                filename=doc.filename,
+                document_type=doc.document_type,
+                document_status=doc.status,
+                invoice_number=doc.invoice_number,
+                invoice_date=doc.invoice_date,
+                due_date=doc.due_date,
+                document_amount=doc.total_amount or Decimal("0.00"),
+                vendor_id=doc.vendor_id,
+                vendor_name=doc.vendor.name if doc.vendor else None,
+                vendor_gstin=doc.vendor.gstin if doc.vendor else None,
+                rule_code=af.rule_code,
+                severity=af.severity,
+                message=af.message,
+                details=af.details,
+                financial_impact=impact,
+                action_required=get_action_required(af.rule_code, af.resolved),
+                resolved=af.resolved,
+                created_at=af.created_at,
+            )
+        )
+
+    rows.sort(
+        key=lambda item: (
+            item.resolved,
+            SEVERITY_ORDER.get(item.severity, 9),
+            -float(item.financial_impact),
+        )
+    )
+    return rows
+
+
+@router.get("/settings", response_model=WorkspaceSettingsResponse)
+def get_workspace_settings(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Company, user, compliance thresholds, and runtime configuration summary."""
+    settings = get_settings()
+    company = db.get(Company, current_user.company_id)
+    users_count = (
+        db.scalar(
+            select(func.count(User.id)).where(User.company_id == current_user.company_id)
+        )
+        or 1
+    )
+    return WorkspaceSettingsResponse(
+        company_id=current_user.company_id,
+        company_name=company.name if company else "Workspace Company",
+        user_email=current_user.email,
+        user_name=current_user.name,
+        user_role=current_user.role,
+        environment=settings.environment,
+        gemini_model=settings.gemini_model,
+        gemini_configured=bool(settings.gemini_api_key.strip()),
+        confidence_threshold=settings.confidence_threshold,
+        math_tolerance=settings.math_tolerance,
+        price_spike_multiplier=settings.price_spike_multiplier,
+        rate_limit_requests=settings.rate_limit_requests,
+        rate_limit_window_seconds=settings.rate_limit_window_seconds,
+        langfuse_enabled=settings.langfuse_enabled,
+        langfuse_configured=is_langfuse_configured(),
+        langfuse_host=settings.langfuse_host,
+        users_count=int(users_count),
     )

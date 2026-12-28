@@ -1,12 +1,13 @@
 import {
-  Activity,
   AlertTriangle,
   Building2,
+  FileBarChart2,
   FileSearch,
   LayoutDashboard,
   LogOut,
   MessageSquareText,
-  UploadCloud,
+  Settings,
+  ShieldAlert,
 } from "lucide-react";
 import type { ActiveTab, AuthUser } from "../types";
 
@@ -14,6 +15,7 @@ interface SidebarProps {
   activeTab: ActiveTab;
   onSelect: (tab: ActiveTab) => void;
   pendingReviewCount: number;
+  unresolvedFindingsCount: number;
   currentUser: AuthUser;
   onLogout: () => void;
 }
@@ -22,22 +24,31 @@ export function Sidebar({
   activeTab,
   onSelect,
   pendingReviewCount,
+  unresolvedFindingsCount,
   currentUser,
   onLogout,
 }: SidebarProps) {
-  const navItems: { id: ActiveTab; label: string; icon: JSX.Element; badge?: number }[] = [
-    { id: "overview", label: "Audit Overview", icon: <LayoutDashboard size={17} /> },
-    { id: "upload", label: "Batch Ingestion", icon: <UploadCloud size={17} /> },
+  const navItems: { id: ActiveTab; label: string; icon: JSX.Element; badge?: number; badgeClass?: string }[] = [
+    { id: "overview", label: "Overview", icon: <LayoutDashboard size={17} /> },
+    { id: "documents", label: "Documents", icon: <FileSearch size={17} /> },
     {
-      id: "hitl",
-      label: "HITL Review Queue",
+      id: "findings",
+      label: "Audit Findings",
+      icon: <ShieldAlert size={17} />,
+      badge: unresolvedFindingsCount,
+      badgeClass: "badge-critical",
+    },
+    {
+      id: "review",
+      label: "Review Queue",
       icon: <AlertTriangle size={17} />,
       badge: pendingReviewCount,
+      badgeClass: "badge-needs_review",
     },
-    { id: "documents", label: "Ledger & Docs", icon: <FileSearch size={17} /> },
-    { id: "vendors", label: "Vendor Analytics", icon: <Building2 size={17} /> },
-    { id: "qa", label: "Financial Q&A SQL", icon: <MessageSquareText size={17} /> },
-    { id: "observability", label: "Langfuse Tracing", icon: <Activity size={17} /> },
+    { id: "vendors", label: "Vendors", icon: <Building2 size={17} /> },
+    { id: "ai", label: "Financial AI", icon: <MessageSquareText size={17} /> },
+    { id: "reports", label: "Reports", icon: <FileBarChart2 size={17} /> },
+    { id: "settings", label: "Settings", icon: <Settings size={17} /> },
   ];
 
   return (
@@ -62,7 +73,9 @@ export function Sidebar({
               {item.label}
             </span>
             {item.badge !== undefined && item.badge > 0 && (
-              <span className="badge badge-needs_review">{item.badge}</span>
+              <span className={`badge ${item.badgeClass || "badge-needs_review"}`}>
+                {item.badge}
+              </span>
             )}
           </button>
         ))}

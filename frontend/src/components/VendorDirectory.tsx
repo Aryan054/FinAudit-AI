@@ -25,7 +25,8 @@ export function VendorDirectory({ vendors }: { vendors: VendorAnalyticsItem[] })
               <th>Total Spend</th>
               <th>Overdue</th>
               <th>Tax Discrepancy</th>
-              <th>Audit Findings</th>
+              <th>Exposure & Risk</th>
+              <th>Recommended Action</th>
             </tr>
           </thead>
           <tbody>
@@ -63,19 +64,26 @@ export function VendorDirectory({ vendors }: { vendors: VendorAnalyticsItem[] })
                   ₹{Number(v.total_tax_discrepancy).toLocaleString("en-IN")}
                 </td>
                 <td>
-                  <span
-                    className={`badge ${
-                      v.audit_findings_count > 0 ? "badge-needs_review" : "badge-approved"
-                    }`}
-                  >
-                    {v.audit_findings_count} finding(s)
-                  </span>
+                  <div style={{ fontWeight: 700, color: Number(v.risk_exposure_value || 0) > 0 ? "#fb7185" : "#34d399" }}>
+                    ₹{Number(v.risk_exposure_value || 0).toLocaleString("en-IN")}
+                  </div>
+                  <div style={{ marginTop: 4, display: "flex", gap: 6, alignItems: "center" }}>
+                    {v.highest_severity && (
+                      <span className={`badge badge-${v.highest_severity}`}>{v.highest_severity}</span>
+                    )}
+                    <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                      {v.audit_findings_count} finding(s)
+                    </span>
+                  </div>
+                </td>
+                <td style={{ maxWidth: 260, fontSize: 12, color: "var(--text-secondary)" }}>
+                  {v.recommended_action || "No open audit action required."}
                 </td>
               </tr>
             ))}
             {vendors.length === 0 && (
               <tr>
-                <td colSpan={7} style={{ textAlign: "center", padding: 30, color: "var(--text-secondary)" }}>
+                <td colSpan={8} style={{ textAlign: "center", padding: 30, color: "var(--text-secondary)" }}>
                   No vendors recorded yet. Upload invoices or seed the sample batch from Overview.
                 </td>
               </tr>
